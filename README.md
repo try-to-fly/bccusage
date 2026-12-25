@@ -137,6 +137,7 @@ Requires [Blood](https://github.com/anomalyco/blood) `0.0.22` or later (installe
 git clone https://github.com/try-to-fly/bccusage.git
 cd bccusage
 
+blood pkg fetch
 blood check
 blood test
 blood build bccusage.main -o ~/.local/bin/bccusage --release

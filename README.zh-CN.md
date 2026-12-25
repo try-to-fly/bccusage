@@ -137,6 +137,7 @@ tar -xzf bccusage-v0.1.0-macos-arm64.tar.gz
 git clone https://github.com/try-to-fly/bccusage.git
 cd bccusage
 
+blood pkg fetch
 blood check
 blood test
 blood build bccusage.main -o ~/.local/bin/bccusage --release

@@ -68,7 +68,7 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          curl -fsSLO "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION}/tools/install/install.sh"
+          curl -fsSLO --retry 5 --retry-all-errors --retry-delay 3 "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION}/tools/install/install.sh"
           sh install.sh --version "${BLOOD_VERSION}"
           rm -f install.sh
           echo "${HOME}/.blood/bin" >> "$GITHUB_PATH"
@@ -90,7 +90,16 @@ jobs:
           $zipUrl = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip"
           $zipPath = Join-Path $env:RUNNER_TEMP "blood-windows.zip"
           $extractDir = Join-Path $env:RUNNER_TEMP "blood-dist"
-          Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
+              break
+            } catch {
+              if ($attempt -eq 3) { throw }
+              Write-Warning "下载 Blood Windows 包失败（第 $attempt 次），3 秒后重试..."
+              Start-Sleep -Seconds 3
+            }
+          }
           if (Test-Path $extractDir) {
             Remove-Item -Path $extractDir -Recurse -Force
           }
@@ -128,5 +137,14 @@ jobs:
       - name: Check and test
         shell: bash
         run: |
+          for attempt in 1 2 3; do
+            if blood pkg fetch; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 3
+          done
           blood check
           blood test
