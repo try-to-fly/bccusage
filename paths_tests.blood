@@ -1,0 +1,54 @@
+namespace bccusage
+
+test "resolve_home_dir_from follows HOME, USERPROFILE, HOMEDRIVE+HOMEPATH priority" {
+    assert resolve_home_dir_from(.Some("/home/alice"), .Some("C:\\Users\\Alice"), .Some("C:"), .Some("\\Users\\Alice")) == "/home/alice"
+    assert resolve_home_dir_from(.Some(""), .Some("C:\\Users\\Alice"), .Some("C:"), .Some("\\Users\\Bob")) == "C:\\Users\\Alice"
+    assert resolve_home_dir_from(.None, .Some(""), .Some("D:"), .Some("\\Users\\Carol")) == "D:\\Users\\Carol"
+    assert resolve_home_dir_from(.None, .None, .Some("D:"), .None) == ""
+    assert resolve_home_dir_from(.None, .None, .Some(""), .Some("\\Users\\Dave")) == ""
+    assert resolve_home_dir_from(.None, .None, .None, .None) == ""
+}
+
+test "resolve_cache_dir_from follows XDG, LOCALAPPDATA, home, TEMP, TMP fallback priority" {
+    assert resolve_cache_dir_from(
+        .Some("/xdg-cache"),
+        .Some("/local-app"),
+        "/home/alice",
+        .Some("/tmp-a"),
+        .Some("/tmp-b"),
+    ) == std.path.join("/xdg-cache", "bccusage")
+
+    assert resolve_cache_dir_from(
+        .Some(""),
+        .Some("/local-app"),
+        "/home/alice",
+        .Some("/tmp-a"),
+        .Some("/tmp-b"),
+    ) == std.path.join(std.path.join("/local-app", "bccusage"), "cache")
+
+    assert resolve_cache_dir_from(
+        .None,
+        .Some(""),
+        "/home/alice",
+        .Some("/tmp-a"),
+        .Some("/tmp-b"),
+    ) == std.path.join(std.path.join("/home/alice", ".cache"), "bccusage")
+
+    assert resolve_cache_dir_from(
+        .None,
+        .None,
+        "",
+        .Some("/tmp-a"),
+        .Some("/tmp-b"),
+    ) == std.path.join("/tmp-a", "bccusage-cache")
+
+    assert resolve_cache_dir_from(
+        .None,
+        .None,
+        "",
+        .Some(""),
+        .Some("/tmp-b"),
+    ) == std.path.join("/tmp-b", "bccusage-cache")
+
+    assert resolve_cache_dir_from(.None, .None, "", .None, .None) == "/tmp/bccusage-cache"
+}

@@ -88,6 +88,49 @@
 
 ## 安装与构建
 
+### 预编译二进制
+
+预编译二进制发布在 [GitHub Releases](https://github.com/try-to-fly/bccusage/releases)，并附带 `SHA256SUMS.txt` 校验文件。
+
+| 平台 | 构建目标 | 状态 |
+| :--- | :--- | :---: |
+| macOS（Apple Silicon） | `macos-arm64` | 正式支持 |
+| Linux（`x86_64`，glibc 2.27+） | `linux-x86_64` | 正式支持 |
+| Linux（`arm64`，glibc 2.27+） | `linux-arm64` | 正式支持 |
+| Windows（`x86_64`） | `windows-x86_64` | 实验性 |
+
+#### 一键安装（macOS / Linux）
+
+默认安装到 `~/.local/bin/bccusage`（支持 `--version`、`--dir` 或 `BCCUSAGE_VERSION`、`BCCUSAGE_INSTALL_DIR` 覆盖）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/try-to-fly/bccusage/main/scripts/install.sh | sh
+```
+
+#### 一键安装（Windows PowerShell，实验性）
+
+默认安装到 `%LOCALAPPDATA%\bccusage\bin\bccusage.exe` 并自动加入用户级 `PATH`：
+
+```powershell
+irm https://raw.githubusercontent.com/try-to-fly/bccusage/main/scripts/install.ps1 | iex
+```
+
+#### 手动下载与校验
+
+从 [GitHub Releases](https://github.com/try-to-fly/bccusage/releases) 下载对应平台的压缩包与 `SHA256SUMS.txt`，校验通过后解压使用：
+
+```sh
+# Linux
+grep "bccusage-v0.1.0-linux-x86_64.tar.gz" SHA256SUMS.txt | sha256sum -c -
+tar -xzf bccusage-v0.1.0-linux-x86_64.tar.gz
+
+# macOS
+grep "bccusage-v0.1.0-macos-arm64.tar.gz" SHA256SUMS.txt | shasum -a 256 -c -
+tar -xzf bccusage-v0.1.0-macos-arm64.tar.gz
+```
+
+### 从源码构建
+
 需要 [Blood](https://github.com/anomalyco/blood) `0.0.22` 或更高版本（默认安装在 `~/.blood/bin/blood`）。
 
 ```sh

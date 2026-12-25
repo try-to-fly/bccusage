@@ -7,8 +7,8 @@ pub struct ClaudeCandidate {
 
 priv fn claude_candidate_roots(home: str) -> Vec<str> {
     [
-        "${home}/.claude/projects",
-        "${home}/.config/claude/projects",
+        std.path.join(std.path.join(home, ".claude"), "projects"),
+        std.path.join(std.path.join(std.path.join(home, ".config"), "claude"), "projects"),
     ]
 }
 
@@ -73,7 +73,7 @@ pub fn discover_claude_jsonl(
         }
     }
     if (roots.is_empty()) {
-        let home = std.sys.Env.var("HOME") ?? ""
+        let home = resolve_home_dir()
         if (!home.is_empty()) {
             let cands = claude_candidate_roots(home)
             for r in cands {

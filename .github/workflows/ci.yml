@@ -1,0 +1,132 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.22"
+
+jobs:
+  verify:
+    name: Verify Version & Scripts
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check version consistency
+        run: ./scripts/check-version.sh
+
+      - name: Validate shell script syntax
+        run: sh -n scripts/check-version.sh scripts/install.sh
+
+  test:
+    name: Test (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-15
+            experimental: false
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            experimental: false
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            experimental: false
+          - target: windows-x86_64
+            os: windows-latest
+            experimental: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+
+      - name: Install Blood (macOS / Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSLO "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION}/tools/install/install.sh"
+          sh install.sh --version "${BLOOD_VERSION}"
+          rm -f install.sh
+          echo "${HOME}/.blood/bin" >> "$GITHUB_PATH"
+          "${HOME}/.blood/bin/blood" --version
+
+      - name: Setup MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Blood (Windows experimental)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          }
+          $zipUrl = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          $zipPath = Join-Path $env:RUNNER_TEMP "blood-windows.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "blood-dist"
+          Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
+          if (Test-Path $extractDir) {
+            Remove-Item -Path $extractDir -Recurse -Force
+          }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          $installer = Get-ChildItem -Path $extractDir -Filter "install.ps1" -Recurse -File | Select-Object -First 1
+          if ($null -ne $installer) {
+            & $installer.FullName
+          }
+
+          $bloodBinDir = $null
+          $candidates = @(
+            (Join-Path $env:USERPROFILE ".blood\bin"),
+            (Join-Path $env:LOCALAPPDATA "blood\bin")
+          )
+          foreach ($dir in $candidates) {
+            if ($dir -and (Test-Path (Join-Path $dir "blood.exe"))) {
+              $bloodBinDir = $dir
+              break
+            }
+          }
+          if ($null -eq $bloodBinDir) {
+            $found = Get-ChildItem -Path $extractDir -Filter "blood.exe" -Recurse -File | Select-Object -First 1
+            if ($null -ne $found) {
+              $bloodBinDir = $found.DirectoryName
+            }
+          }
+          if ($null -eq $bloodBinDir) {
+            throw "安装完成后未找到 blood.exe"
+          }
+          $bloodBinDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$bloodBinDir;$env:PATH"
+          blood --version
+
+      - name: Check and test
+        shell: bash
+        run: |
+          blood check
+          blood test

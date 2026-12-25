@@ -1,0 +1,317 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.22"
+
+jobs:
+  prepare:
+    name: Validate Version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+      is_release_tag: ${{ steps.mode.outputs.is_release_tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate version consistency
+        id: check
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            ./scripts/check-version.sh "${{ github.ref_name }}"
+          else
+            ./scripts/check-version.sh
+          fi
+
+      - name: Determine release mode
+        id: mode
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "is_release_tag=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_release_tag=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-15
+            archive: tar.gz
+            experimental: false
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            archive: tar.gz
+            experimental: false
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            experimental: false
+          - target: windows-x86_64
+            os: windows-latest
+            archive: zip
+            experimental: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+
+      - name: Install Blood (macOS / Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSLO "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION}/tools/install/install.sh"
+          sh install.sh --version "${BLOOD_VERSION}"
+          rm -f install.sh
+          echo "${HOME}/.blood/bin" >> "$GITHUB_PATH"
+          "${HOME}/.blood/bin/blood" --version
+
+      - name: Setup MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Blood (Windows experimental)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          }
+          $zipUrl = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          $zipPath = Join-Path $env:RUNNER_TEMP "blood-windows.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "blood-dist"
+          Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
+          if (Test-Path $extractDir) {
+            Remove-Item -Path $extractDir -Recurse -Force
+          }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          $installer = Get-ChildItem -Path $extractDir -Filter "install.ps1" -Recurse -File | Select-Object -First 1
+          if ($null -ne $installer) {
+            & $installer.FullName
+          }
+
+          $bloodBinDir = $null
+          $candidates = @(
+            (Join-Path $env:USERPROFILE ".blood\bin"),
+            (Join-Path $env:LOCALAPPDATA "blood\bin")
+          )
+          foreach ($dir in $candidates) {
+            if ($dir -and (Test-Path (Join-Path $dir "blood.exe"))) {
+              $bloodBinDir = $dir
+              break
+            }
+          }
+          if ($null -eq $bloodBinDir) {
+            $found = Get-ChildItem -Path $extractDir -Filter "blood.exe" -Recurse -File | Select-Object -First 1
+            if ($null -ne $found) {
+              $bloodBinDir = $found.DirectoryName
+            }
+          }
+          if ($null -eq $bloodBinDir) {
+            throw "安装完成后未找到 blood.exe"
+          }
+          $bloodBinDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$bloodBinDir;$env:PATH"
+          blood --version
+
+      - name: Check and test
+        shell: bash
+        run: |
+          blood check
+          blood test
+
+      - name: Build release binary (macOS / Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist stage
+          blood build bccusage.main -o stage/bccusage --release
+          chmod 755 stage/bccusage
+
+          SMOKE_HOME="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_HOME"' EXIT
+          GOT_VER="$(HOME="$SMOKE_HOME" XDG_CACHE_HOME="$SMOKE_HOME/.cache" ./stage/bccusage --version)"
+          EXPECTED_VER="bccusage ${VERSION}"
+          if [ "$GOT_VER" != "$EXPECTED_VER" ]; then
+            echo "冒烟测试失败: 期望 '${EXPECTED_VER}'，实际 '${GOT_VER}'" >&2
+            exit 1
+          fi
+          HOME="$SMOKE_HOME" XDG_CACHE_HOME="$SMOKE_HOME/.cache" ./stage/bccusage --help >/dev/null
+          HOME="$SMOKE_HOME" XDG_CACHE_HOME="$SMOKE_HOME/.cache" ./stage/bccusage daily --range today --offline --no-cache --format json >/dev/null
+
+          cp LICENSE README.md README.zh-CN.md stage/
+          tar -czf "dist/bccusage-${TAG}-${TARGET}.tar.gz" -C stage bccusage LICENSE README.md README.zh-CN.md
+          ls -lh dist/
+
+      - name: Build release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path dist, stage -Force | Out-Null
+          blood build bccusage.main -o stage\bccusage.exe --release
+          if ($LASTEXITCODE -ne 0) {
+            throw "blood build 失败（退出码 $LASTEXITCODE）"
+          }
+
+          $smokeHome = Join-Path $env:RUNNER_TEMP "bccusage-smoke-home"
+          New-Item -ItemType Directory -Path $smokeHome -Force | Out-Null
+          $env:HOME = $smokeHome
+          $env:USERPROFILE = $smokeHome
+          $env:LOCALAPPDATA = Join-Path $smokeHome "AppData\Local"
+          $env:XDG_CACHE_HOME = Join-Path $smokeHome ".cache"
+
+          $gotVer = (& .\stage\bccusage.exe --version).Trim()
+          $expectedVer = "bccusage $env:VERSION"
+          if ($gotVer -ne $expectedVer) {
+            throw "冒烟测试失败: 期望 '$expectedVer'，实际 '$gotVer'"
+          }
+          & .\stage\bccusage.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "--help 冒烟测试失败" }
+          & .\stage\bccusage.exe daily --range today --offline --no-cache --format json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "JSON 报表冒烟测试失败" }
+
+          Copy-Item LICENSE, README.md, README.zh-CN.md -Destination stage\
+          $archivePath = "dist\bccusage-$env:TAG-$env:TARGET.zip"
+          Compress-Archive -Path "stage\*" -DestinationPath $archivePath -Force
+          Get-ChildItem dist\
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    if: ${{ needs.prepare.outputs.is_release_tag == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify artifacts and generate SHA256SUMS.txt
+        id: verify
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          REQUIRED_TARGETS=("macos-arm64" "linux-x86_64" "linux-arm64")
+          for t in "${REQUIRED_TARGETS[@]}"; do
+            f="dist/bccusage-${TAG}-${t}.tar.gz"
+            if [ ! -f "$f" ]; then
+              echo "错误: 缺少必选发布产物 ${f}" >&2
+              exit 1
+            fi
+          done
+
+          WIN_ARCHIVE="dist/bccusage-${TAG}-windows-x86_64.zip"
+          if [ -f "$WIN_ARCHIVE" ]; then
+            HAS_WINDOWS="true"
+          else
+            HAS_WINDOWS="false"
+          fi
+          echo "has_windows=${HAS_WINDOWS}" >> "$GITHUB_OUTPUT"
+
+          (
+            cd dist
+            export LC_ALL=C
+            for f in bccusage-*.tar.gz bccusage-*.zip; do
+              if [ -f "$f" ]; then
+                sha256sum "$f"
+              fi
+            done > SHA256SUMS.txt
+          )
+
+          {
+            echo "## Release ${TAG} 产物汇总"
+            echo ""
+            echo "| 平台 | 状态 | 文件名 |"
+            echo "| :--- | :---: | :--- |"
+            for t in "${REQUIRED_TARGETS[@]}"; do
+              echo "| \`${t}\` | 已包含 | \`bccusage-${TAG}-${t}.tar.gz\` |"
+            done
+            if [ "$HAS_WINDOWS" = "true" ]; then
+              echo "| \`windows-x86_64\` (experimental) | 已包含 | \`bccusage-${TAG}-windows-x86_64.zip\` |"
+            else
+              echo "| \`windows-x86_64\` (experimental) | 未包含（构建失败） | — |"
+            fi
+            echo ""
+            echo "### SHA256SUMS.txt"
+            echo '```text'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          HAS_WINDOWS: ${{ steps.verify.outputs.has_windows }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} 已存在，覆盖上传构建产物..."
+            gh release upload "$TAG" dist/* --clobber
+          else
+            args=("$TAG" dist/* --title "$TAG" --generate-notes)
+            if [ "$PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            if [ "$HAS_WINDOWS" = "false" ]; then
+              args+=(--notes "> Note: Experimental \`windows-x86_64\` build failed and is not included in this release.")
+            fi
+            gh release create "${args[@]}"
+          fi

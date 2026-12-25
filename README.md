@@ -88,6 +88,49 @@ Notes on remaining cost differences:
 
 ## Installation & Build
 
+### Pre-built Binaries
+
+Pre-built binaries are published on [GitHub Releases](https://github.com/try-to-fly/bccusage/releases) with `SHA256SUMS.txt` verification.
+
+| Platform | Target | Status |
+| :--- | :--- | :---: |
+| macOS (Apple Silicon) | `macos-arm64` | Supported |
+| Linux (`x86_64`, glibc 2.27+) | `linux-x86_64` | Supported |
+| Linux (`arm64`, glibc 2.27+) | `linux-arm64` | Supported |
+| Windows (`x86_64`) | `windows-x86_64` | Experimental |
+
+#### One-line Install (macOS / Linux)
+
+Installs to `~/.local/bin/bccusage` by default (override via `--version`, `--dir`, `BCCUSAGE_VERSION`, or `BCCUSAGE_INSTALL_DIR`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/try-to-fly/bccusage/main/scripts/install.sh | sh
+```
+
+#### One-line Install (Windows PowerShell, Experimental)
+
+Installs to `%LOCALAPPDATA%\bccusage\bin\bccusage.exe` and adds it to your user `PATH`:
+
+```powershell
+irm https://raw.githubusercontent.com/try-to-fly/bccusage/main/scripts/install.ps1 | iex
+```
+
+#### Manual Download & Checksum Verification
+
+Download the archive for your platform and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/try-to-fly/bccusage/releases), then verify before extracting:
+
+```sh
+# Linux
+grep "bccusage-v0.1.0-linux-x86_64.tar.gz" SHA256SUMS.txt | sha256sum -c -
+tar -xzf bccusage-v0.1.0-linux-x86_64.tar.gz
+
+# macOS
+grep "bccusage-v0.1.0-macos-arm64.tar.gz" SHA256SUMS.txt | shasum -a 256 -c -
+tar -xzf bccusage-v0.1.0-macos-arm64.tar.gz
+```
+
+### Build from Source
+
 Requires [Blood](https://github.com/anomalyco/blood) `0.0.22` or later (installed by default at `~/.blood/bin/blood`).
 
 ```sh

@@ -1,0 +1,88 @@
+namespace bccusage
+
+pub fn resolve_home_dir_from(
+    home: Option<str>,
+    userprofile: Option<str>,
+    homedrive: Option<str>,
+    homepath: Option<str>,
+) -> str {
+    if (home is .Some(h)) {
+        if (!h.is_empty()) {
+            return h.clone()
+        }
+    }
+    if (userprofile is .Some(u)) {
+        if (!u.is_empty()) {
+            return u.clone()
+        }
+    }
+    if (homedrive is .Some(d)) {
+        if (homepath is .Some(p)) {
+            if (!d.is_empty() && !p.is_empty()) {
+                return "${d}${p}"
+            }
+        }
+    }
+    ""
+}
+
+pub fn resolve_home_dir() -> str needs { std.sys.Env } {
+    resolve_home_dir_from(
+        std.sys.Env.var("HOME"),
+        std.sys.Env.var("USERPROFILE"),
+        std.sys.Env.var("HOMEDRIVE"),
+        std.sys.Env.var("HOMEPATH"),
+    )
+}
+
+pub fn resolve_appdata_dir() -> str needs { std.sys.Env } {
+    if (std.sys.Env.var("APPDATA") is .Some(v)) {
+        if (!v.is_empty()) {
+            return v.clone()
+        }
+    }
+    ""
+}
+
+pub fn resolve_cache_dir_from(
+    xdg_cache_home: Option<str>,
+    local_app_data: Option<str>,
+    home: str,
+    temp: Option<str>,
+    tmp: Option<str>,
+) -> str {
+    if (xdg_cache_home is .Some(xdg)) {
+        if (!xdg.is_empty()) {
+            return std.path.join(xdg, "bccusage")
+        }
+    }
+    if (local_app_data is .Some(lad)) {
+        if (!lad.is_empty()) {
+            return std.path.join(std.path.join(lad, "bccusage"), "cache")
+        }
+    }
+    if (!home.is_empty()) {
+        return std.path.join(std.path.join(home, ".cache"), "bccusage")
+    }
+    if (temp is .Some(t)) {
+        if (!t.is_empty()) {
+            return std.path.join(t, "bccusage-cache")
+        }
+    }
+    if (tmp is .Some(t)) {
+        if (!t.is_empty()) {
+            return std.path.join(t, "bccusage-cache")
+        }
+    }
+    "/tmp/bccusage-cache"
+}
+
+pub fn resolve_cache_dir(home: str) -> str needs { std.sys.Env } {
+    resolve_cache_dir_from(
+        std.sys.Env.var("XDG_CACHE_HOME"),
+        std.sys.Env.var("LOCALAPPDATA"),
+        home,
+        std.sys.Env.var("TEMP"),
+        std.sys.Env.var("TMP"),
+    )
+}

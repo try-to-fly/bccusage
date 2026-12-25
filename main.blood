@@ -155,7 +155,7 @@ priv fn check_sandbox_denied(home: str, agents: [str]) -> Vec<str> needs { std.s
         return denied
     }
     for ag in agents {
-        let dir = if (ag == "antigravity") { "${home}/.gemini" } else { "${home}/.claude" }
+        let dir = if (ag == "antigravity") { std.path.join(home, ".gemini") } else { std.path.join(home, ".claude") }
         let res = try std.sys.Fs.list(dir)
         if (res is .Err(e)) {
             if (e.kind is .Denied) {
@@ -372,7 +372,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
             return 1
         }
 
-        let home = std.sys.Env.var("HOME") ?? ""
+        let home = resolve_home_dir()
         let denied = check_sandbox_denied(home, agents.view_of())
         if (denied.len() == agents.len() && !denied.is_empty()) {
             std.sys.Stdio.eprintln("SANDBOX_BLOCKED: 无法读取日志目录（${join_strs(denied.view_of(), ", ")}），请在关闭沙箱后重试。")
@@ -418,7 +418,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         let cutoff_ns = (cutoff_days * 86_400 - zone_offset_s) * 1_000_000_000
         let prune = !opts.no_prune
         let use_cache = !opts.no_cache
-        let cache_dir = if (home.is_empty()) { "/tmp/bccusage-cache" } else { std.path.join(home, ".cache/bccusage") }
+        let cache_dir = resolve_cache_dir(home)
         let cache_path = std.path.join(cache_dir, "index.db")
 
         let warnings: Vec<str> = []

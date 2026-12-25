@@ -11,15 +11,24 @@ pub struct AntigravityLoadOutput {
     pub warnings: Vec<str>,
 }
 
-priv fn ag_candidate_roots(home: str) -> Vec<str> {
-    [
-        "${home}/.gemini/antigravity",
-        "${home}/.gemini/antigravity-cli",
-        "${home}/.gemini/antigravity-ide",
-        "${home}/.gemini/antigravity-backup",
-        "${home}/.gemini/antigravity-acp",
-        "${home}/.config/antigravity",
-    ]
+priv fn ag_candidate_roots(home: str, appdata: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if (!home.is_empty()) {
+        let gemini = std.path.join(home, ".gemini")
+        out.push(std.path.join(gemini, "antigravity"))
+        out.push(std.path.join(gemini, "antigravity-cli"))
+        out.push(std.path.join(gemini, "antigravity-ide"))
+        out.push(std.path.join(gemini, "antigravity-backup"))
+        out.push(std.path.join(gemini, "antigravity-acp"))
+        out.push(std.path.join(std.path.join(home, ".config"), "antigravity"))
+    }
+    if (!appdata.is_empty()) {
+        let ap = std.path.join(appdata, "antigravity")
+        if (!out.contains(ap)) {
+            out.push(ap)
+        }
+    }
+    out
 }
 
 priv fn session_id_from_db_name(name: str) -> str {
@@ -41,9 +50,10 @@ pub fn discover_antigravity_dbs(
         }
     }
     if (roots.is_empty()) {
-        let home = std.sys.Env.var("HOME") ?? ""
-        if (!home.is_empty()) {
-            let cands = ag_candidate_roots(home)
+        let home = resolve_home_dir()
+        let appdata = resolve_appdata_dir()
+        if (!home.is_empty() || !appdata.is_empty()) {
+            let cands = ag_candidate_roots(home, appdata)
             for r in cands {
                 let conv = std.path.join(r, "conversations")
                 let ok = std.sys.Fs.exists(conv) catch { _ => false }
