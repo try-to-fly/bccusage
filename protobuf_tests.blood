@@ -1,0 +1,134 @@
+namespace bccusage
+
+test "protobuf decodes varint and model usage with missing field 10" {
+    // field 1 (varint 1532), field 2 (varint 300), field 3 (varint 150), field 5 (varint 1000), field 9 (varint 50)
+    let buf: Vec<u8> = [
+        0x08u8, 0xfcu8, 0x0bu8,
+        0x10u8, 0xacu8, 0x02u8,
+        0x18u8, 0x96u8, 0x01u8,
+        0x28u8, 0xe8u8, 0x07u8,
+        0x48u8, 0x32u8,
+    ]
+    let u = decode_model_usage(buf.view_of(), 0, buf.len())
+    assert u.has_any
+    assert u.model_enum == 1532
+    assert u.input == 300
+    assert u.output == 100
+    assert u.reasoning == 50
+    assert u.cache_read == 1000
+    assert model_from_enum(u.model_enum, "") == "gemini-4-neon"
+    assert model_from_enum(1528, "") == "gemini-4-hydrogen"
+    assert model_from_enum(1402, "") == "claude-opus-5-5"
+}
+
+test "protobuf decodes nested gen_metadata with model name" {
+    // inner: field 4 (usage len 6: f1=1556, f2=10, f3=5), field 19 ("gemini-4-helium")
+    let model = "gemini-4-helium"
+    let inner = std.bytes.Bytes.new()
+    inner.push_byte(0x22u8)
+    inner.push_byte(7u8)
+    inner.push_byte(0x08u8)
+    inner.push_byte(0x94u8)
+    inner.push_byte(0x0cu8)
+    inner.push_byte(0x10u8)
+    inner.push_byte(10u8)
+    inner.push_byte(0x18u8)
+    inner.push_byte(5u8)
+    inner.push_byte(0x9au8)
+    inner.push_byte(0x01u8)
+    inner.push_byte(model.len().to_u8())
+    inner.push_str(model)
+
+    let outer = std.bytes.Bytes.new()
+    outer.push_byte(0x0au8)
+    outer.push_byte(inner.len().to_u8())
+    outer.push_bytes(inner.view_of())
+
+    let .Some(parsed) = decode_gen_metadata(outer.view_of()) else { fail std.NotFound {} }
+    assert parsed.model_name == "gemini-4-helium"
+    assert parsed.input == 10
+    assert parsed.output == 5
+}
+
+test "antigravity parses self-contained temp db" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bccusage-ag-test")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db_path = std.path.join(tmp.path(), "sample-session.db")
+
+        // trajectory_metadata_blob: field 2 (Timestamp: seconds = 1766544000 -> 2025-12-24 UTC)
+        let ts_inner: Vec<u8> = [0x08u8, 0x80u8, 0xa8u8, 0x99u8, 0xcau8, 0x06u8]
+        let traj = std.bytes.Bytes.new()
+        traj.push_byte(0x12u8)
+        traj.push_byte(ts_inner.len().to_u8())
+        traj.push_bytes(ts_inner.view_of())
+
+        // steps.metadata: field 7 (Timestamp: seconds = 1766544000), field 35 ("resp-1")
+        let resp_id = "resp-1"
+        let step = std.bytes.Bytes.new()
+        step.push_byte(0x3au8)
+        step.push_byte(ts_inner.len().to_u8())
+        step.push_bytes(ts_inner.view_of())
+        step.push_byte(0x9au8)
+        step.push_byte(0x02u8)
+        step.push_byte(resp_id.len().to_u8())
+        step.push_str(resp_id)
+
+        // gen_metadata: field 1 -> field 4 (usage: f1=1556, f2=120, f3=80, f5=1000, f7="resp-1", f9=20), field 19 ("gemini-4-helium")
+        let usage = std.bytes.Bytes.new()
+        usage.push_byte(0x08u8)
+        usage.push_byte(0x94u8)
+        usage.push_byte(0x0cu8)
+        usage.push_byte(0x10u8)
+        usage.push_byte(120u8)
+        usage.push_byte(0x18u8)
+        usage.push_byte(80u8)
+        usage.push_byte(0x28u8)
+        usage.push_byte(0xe8u8)
+        usage.push_byte(0x07u8)
+        usage.push_byte(0x3au8)
+        usage.push_byte(resp_id.len().to_u8())
+        usage.push_str(resp_id)
+        usage.push_byte(0x48u8)
+        usage.push_byte(20u8)
+
+        let model = "gemini-4-helium"
+        let inner = std.bytes.Bytes.new()
+        inner.push_byte(0x22u8)
+        inner.push_byte(usage.len().to_u8())
+        inner.push_bytes(usage.view_of())
+        inner.push_byte(0x9au8)
+        inner.push_byte(0x01u8)
+        inner.push_byte(model.len().to_u8())
+        inner.push_str(model)
+
+        let outer = std.bytes.Bytes.new()
+        outer.push_byte(0x0au8)
+        outer.push_byte(inner.len().to_u8())
+        outer.push_bytes(inner.view_of())
+
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE trajectory_metadata_blob (data BLOB)")?
+            let _ = db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)")?
+            let _ = db.exec("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)")?
+            let p_traj: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Blob(std.bytes.Bytes.into_vec(move traj))]
+            let _ = db.exec_params("INSERT INTO trajectory_metadata_blob (data) VALUES (?)", p_traj.view_of())?
+            let p_step: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Blob(std.bytes.Bytes.into_vec(move step))]
+            let _ = db.exec_params("INSERT INTO steps (idx, metadata) VALUES (0, ?)", p_step.view_of())?
+            let p_gen: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Blob(std.bytes.Bytes.into_vec(move outer))]
+            let _ = db.exec_params("INSERT INTO gen_metadata (idx, data) VALUES (0, ?)", p_gen.view_of())?
+        }
+
+        let aggs = parse_antigravity_db(db_path, "sample-session", 0)?
+        assert aggs.len() == 1
+        assert aggs[0].model == "gemini-4-helium"
+        assert aggs[0].dedup_key == "resp-1"
+        assert aggs[0].tokens.input == 120
+        assert aggs[0].tokens.output == 60
+        assert aggs[0].tokens.reasoning == 20
+        assert aggs[0].tokens.cache_read == 1000
+        assert tokens_total(aggs[0].tokens) == 1200
+    }
+}

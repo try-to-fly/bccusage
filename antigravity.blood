@@ -1,0 +1,250 @@
+namespace bccusage
+
+pub struct AntigravityCandidate {
+    pub fp: FileFingerprint,
+    pub session_id: str,
+}
+
+pub struct AntigravityLoadOutput {
+    pub aggs: Vec<CachedAgg>,
+    pub stats: ScanStats,
+    pub warnings: Vec<str>,
+}
+
+priv fn ag_candidate_roots(home: str) -> Vec<str> {
+    [
+        "${home}/.gemini/antigravity",
+        "${home}/.gemini/antigravity-cli",
+        "${home}/.gemini/antigravity-ide",
+        "${home}/.gemini/antigravity-backup",
+        "${home}/.gemini/antigravity-acp",
+        "${home}/.config/antigravity",
+    ]
+}
+
+priv fn session_id_from_db_name(name: str) -> str {
+    if (name.ends_with(".db") && name.len() > 3) {
+        return name[0..(name.len() - 3)].clone()
+    }
+    name.clone()
+}
+
+pub fn discover_antigravity_dbs(
+    cutoff_ns: i64,
+    prune: bool,
+) -> (Vec<AntigravityCandidate>, ScanStats) needs { std.sys.Env, std.sys.Fs } {
+    let stats = ScanStats {}
+    let roots: Vec<str> = []
+    if (std.sys.Env.var("ANTIGRAVITY_DATA_DIR") is .Some(explicit)) {
+        if (!explicit.is_empty()) {
+            roots.push(explicit)
+        }
+    }
+    if (roots.is_empty()) {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if (!home.is_empty()) {
+            let cands = ag_candidate_roots(home)
+            for r in cands {
+                let conv = std.path.join(r, "conversations")
+                let ok = std.sys.Fs.exists(conv) catch { _ => false }
+                if (ok) {
+                    roots.push(r.clone())
+                }
+            }
+        }
+    }
+
+    let best: Map<str, (i64, AntigravityCandidate)> = Map.new()
+    for root in roots {
+        let conv = std.path.join(root, "conversations")
+        let entries = std.sys.Fs.list(conv) catch { _ => continue }
+        for e in entries {
+            if (!e.name.ends_with(".db")) { continue }
+            stats.total_files += 1
+            let db_path = std.path.join(conv, e.name)
+            let db_st = std.sys.Fs.stat(db_path) catch { _ => continue }
+            let wal_path = "${db_path}-wal"
+            let wal_mtime_ns: i64 = 0
+            let wal_size: u64 = 0
+            let wal_active = false
+            let wal_res = try std.sys.Fs.stat(wal_path)
+            if (wal_res is .Ok(wst)) {
+                wal_mtime_ns = wst.modified.ns
+                wal_size = wst.len
+                wal_active = wal_size > 0 && wal_mtime_ns >= cutoff_ns
+            }
+            if (prune && db_st.modified.ns < cutoff_ns && !wal_active) {
+                stats.pruned_files += 1
+                continue
+            }
+            let newest = if (wal_active && wal_mtime_ns > db_st.modified.ns) { wal_mtime_ns } else { db_st.modified.ns }
+            let fp = FileFingerprint {
+                path: db_path,
+                agent: "antigravity",
+                mtime_ns: db_st.modified.ns,
+                size: db_st.len,
+                wal_mtime_ns: wal_mtime_ns,
+                wal_size: wal_size,
+            }
+            let cand = AntigravityCandidate {
+                fp: fp,
+                session_id: session_id_from_db_name(e.name),
+            }
+            let replace_it = match (best.get_view(e.name)) {
+                .Some(prev) => newest > prev.0,
+                .None => true,
+            }
+            if (replace_it) {
+                best.insert(e.name.clone(), (newest, cand))
+            }
+        }
+    }
+
+    let out: Vec<AntigravityCandidate> = []
+    let entries = best.into_entries()
+    while ((try entries.pop()).ok() is .Some(entry)) {
+        let cand = entry.1.1
+        stats.selected_bytes += cand.fp.size + cand.fp.wal_size
+        out.push(move cand)
+    }
+    stats.selected_files = out.len()
+    (out, stats)
+}
+
+priv fn val_to_blob_view(val: view bsqlite.OwnedVal) -> Option<[u8]> from { val } {
+    match (val) {
+        .Blob(b) => .Some(b.view_of()),
+        .Text(t) => .Some(t.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn parse_antigravity_db(
+    path: str,
+    default_session_id: str,
+    zone_offset_s: i64,
+) -> Vec<CachedAgg> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+
+    let fallback_ts: i64 = 0
+    let session_id = default_session_id.clone()
+    let traj_res = try db.query("SELECT data FROM trajectory_metadata_blob LIMIT 1")
+    if (traj_res is .Ok(traj_rs)) {
+        if (traj_rs.len() > 0) {
+            if (traj_rs.cell(0, 0) is .Some(v)) {
+                if (val_to_blob_view(v) is .Some(blob)) {
+                    let info = decode_traj_metadata(blob)
+                    if (info.created_ts_ms > 0) {
+                        fallback_ts = info.created_ts_ms
+                    }
+                }
+            }
+        }
+    }
+
+    let step_ts_by_resp: Map<str, i64> = Map.new()
+    let step_usages: Vec<(i64, RawUsage)> = []
+    let latest_step_ts: i64 = 0
+    let steps_res = try db.query("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx ASC")
+    if (steps_res is .Ok(steps_rs)) {
+        for i in 0..steps_rs.len() {
+            let .Some(v) = steps_rs.cell(i, 1) else { continue }
+            let .Some(blob) = val_to_blob_view(v) else { continue }
+            let sm = decode_step_metadata(blob)
+            if (sm.ts_ms > latest_step_ts) {
+                latest_step_ts = sm.ts_ms
+            }
+            if (!sm.response_id.is_empty() && sm.ts_ms > 0) {
+                step_ts_by_resp.insert(sm.response_id.clone(), sm.ts_ms)
+            }
+            if (sm.usage.has_any) {
+                step_usages.push((sm.ts_ms, move sm.usage))
+            }
+        }
+    }
+
+    let out_aggs: Vec<CachedAgg> = []
+    let gen_rids: Set<str> = Set.new()
+    let last_ts = if (fallback_ts > 0) { fallback_ts } else { latest_step_ts }
+    let gen_res = try db.query("SELECT idx, data FROM gen_metadata ORDER BY idx ASC")
+    if (gen_res is .Ok(gen_rs)) {
+        for i in 0..gen_rs.len() {
+            let .Some(v) = gen_rs.cell(i, 1) else { continue }
+            let .Some(blob) = val_to_blob_view(v) else { continue }
+            let .Some(mu) = decode_gen_metadata(blob) else { continue }
+            let ts_ms: i64 = if (!mu.response_id.is_empty()) {
+                let _ = gen_rids.insert(mu.response_id.clone())
+                step_ts_by_resp.lookup(mu.response_id) ?? last_ts
+            } else {
+                last_ts
+            }
+            if (ts_ms <= 0) { continue }
+            last_ts = ts_ms
+            let date_s = date_from_ts_ms(ts_ms, zone_offset_s)
+            let tok = raw_usage_to_tokens(mu)
+            out_aggs.push(
+                CachedAgg {
+                    local_date: date_s,
+                    agent: "antigravity",
+                    session_id: session_id.clone(),
+                    model: mu.model_name,
+                    dedup_key: mu.response_id,
+                    tokens: tok,
+                    first_ts_ms: ts_ms,
+                    last_ts_ms: ts_ms,
+                },
+            )
+        }
+    }
+
+    // 补充仅出现在 steps.metadata（如压缩/末步生成）而不在 gen_metadata 的记录
+    for pair in step_usages {
+        if (!pair.1.response_id.is_empty() && gen_rids.contains(pair.1.response_id)) {
+            continue
+        }
+        let ts_ms = if (pair.0 > 0) { pair.0 } else { fallback_ts }
+        if (ts_ms <= 0) { continue }
+        let date_s = date_from_ts_ms(ts_ms, zone_offset_s)
+        let m_name = if (pair.1.model_enum == 1537) {
+            "model_placeholder_m537"
+        } else {
+            model_from_enum(pair.1.model_enum, "")
+        }
+        let tok = raw_usage_to_tokens(pair.1)
+        out_aggs.push(
+            CachedAgg {
+                local_date: date_s,
+                agent: "antigravity",
+                session_id: session_id.clone(),
+                model: m_name,
+                dedup_key: pair.1.response_id.clone(),
+                tokens: tok,
+                first_ts_ms: ts_ms,
+                last_ts_ms: ts_ms,
+            },
+        )
+    }
+
+    out_aggs
+}
+
+pub struct ParsedFileResult {
+    pub path: str,
+    pub aggs: Vec<CachedAgg>,
+    pub err: str,
+    pub ok: bool,
+}
+
+pub fn parse_antigravity_batch_parallel(
+    items: Vec<AntigravityCandidate>,
+    zone_offset_s: i64,
+) -> Vec<ParsedFileResult> needs { std.sys.Fs, std.tasks.Tasks } {
+    std.tasks.par_map(items.view_of()) { item =>
+        let res = try parse_antigravity_db(item.fp.path, item.session_id, zone_offset_s)
+        match (res) {
+            .Ok(aggs) => ParsedFileResult { path: item.fp.path.clone(), aggs: aggs, err: "", ok: true },
+            .Err(e) => ParsedFileResult { path: item.fp.path.clone(), aggs: [], err: bsqlite.error_text(e), ok: false },
+        }
+    }
+}

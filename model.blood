@@ -1,0 +1,265 @@
+namespace bccusage
+
+@derive(Copy, Eq)
+pub enum AgentKind {
+    Antigravity,
+    Claude,
+}
+
+pub fn agent_name(kind: AgentKind) -> str {
+    match (kind) {
+        .Antigravity => "antigravity",
+        .Claude => "claude",
+    }
+}
+
+pub fn parse_agent_kind(raw: str) -> Option<AgentKind> {
+    let s = raw.trim()
+    if (s == "antigravity" || s == "agy") {
+        return .Some(.Antigravity)
+    }
+    if (s == "claude" || s == "claude-code") {
+        return .Some(.Claude)
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum Command {
+    Daily,
+    Weekly,
+    Monthly,
+    Session,
+}
+
+@derive(Copy, Eq)
+pub enum OutputFormat {
+    Table,
+    Markdown,
+    Json,
+}
+
+@derive(Copy, Eq)
+pub enum RangePreset {
+    Today,
+    Yesterday,
+    Week,
+    LastWeek,
+    Last7d,
+    Last30d,
+    Month,
+}
+
+@derive(Copy)
+pub struct TokenCounts {
+    pub input: u64 = 0,
+    pub output: u64 = 0,
+    pub cache_creation: u64 = 0,
+    pub cache_creation_1h: u64 = 0,
+    pub cache_read: u64 = 0,
+    pub reasoning: u64 = 0,
+}
+
+pub fn tokens_zero() -> TokenCounts {
+    TokenCounts {
+        input: 0,
+        output: 0,
+        cache_creation: 0,
+        cache_creation_1h: 0,
+        cache_read: 0,
+        reasoning: 0,
+    }
+}
+
+pub fn tokens_add(a: TokenCounts, b: TokenCounts) -> TokenCounts {
+    TokenCounts {
+        input: a.input + b.input,
+        output: a.output + b.output,
+        cache_creation: a.cache_creation + b.cache_creation,
+        cache_creation_1h: a.cache_creation_1h + b.cache_creation_1h,
+        cache_read: a.cache_read + b.cache_read,
+        reasoning: a.reasoning + b.reasoning,
+    }
+}
+
+pub fn tokens_total(t: TokenCounts) -> u64 {
+    t.input + t.cache_creation + t.cache_read + t.output + t.reasoning
+}
+
+pub fn tokens_cache_hit_rate(t: TokenCounts) -> f64 {
+    let denom = t.input + t.cache_creation + t.cache_read
+    if (denom == 0) {
+        return 0.0
+    }
+    t.cache_read.to_f64() / denom.to_f64() * 100.0
+}
+
+pub struct UsageRecord {
+    pub agent: str,
+    pub session_id: str,
+    pub project_path: str,
+    pub timestamp_ms: i64,
+    pub local_date: str,
+    pub model: str,
+    pub tokens: TokenCounts,
+}
+
+pub struct CachedAgg {
+    pub local_date: str,
+    pub agent: str,
+    pub session_id: str,
+    pub model: str,
+    pub dedup_key: str = "",
+    pub tokens: TokenCounts,
+    pub first_ts_ms: i64,
+    pub last_ts_ms: i64,
+}
+
+pub struct FileFingerprint {
+    pub path: str,
+    pub agent: str,
+    pub mtime_ns: i64,
+    pub size: u64,
+    pub wal_mtime_ns: i64,
+    pub wal_size: u64,
+}
+
+@derive(Copy)
+pub struct DateRange {
+    pub since: std.time.Date,
+    pub until: std.time.Date,
+    pub days: u64,
+}
+
+pub struct CompareWindow {
+    pub label: str,
+    pub range: DateRange,
+}
+
+@derive(Copy)
+pub struct PriceSpec {
+    pub input_per_tok: f64,
+    pub output_per_tok: f64,
+    pub cache_create_per_tok: f64,
+    pub cache_create_1h_per_tok: f64,
+    pub cache_read_per_tok: f64,
+    pub tiered_threshold: u64 = 0,
+    pub input_per_tok_above: f64 = 0.0,
+    pub output_per_tok_above: f64 = 0.0,
+    pub cache_create_per_tok_above: f64 = 0.0,
+    pub cache_create_1h_per_tok_above: f64 = 0.0,
+    pub cache_read_per_tok_above: f64 = 0.0,
+    pub estimated: bool = false,
+}
+
+pub struct ModelBreakdown {
+    pub model: str,
+    pub tokens: TokenCounts,
+    pub cost: f64,
+    pub estimated_pricing: bool,
+    pub missing_pricing: bool,
+}
+
+pub struct PeriodRow {
+    pub period: str,
+    pub label: str,
+    pub tokens: TokenCounts,
+    pub total_tokens: u64,
+    pub cost: f64,
+    pub cache_hit_rate: f64,
+    pub agents: Vec<str>,
+    pub models: Vec<ModelBreakdown>,
+}
+
+pub struct AgentSummary {
+    pub agent: str,
+    pub active_days: u64,
+    pub tokens: TokenCounts,
+    pub total_tokens: u64,
+    pub token_share: f64,
+    pub cache_hit_rate: f64,
+    pub cost: f64,
+    pub cost_share: f64,
+}
+
+pub struct ModelSummary {
+    pub model: str,
+    pub active_days: u64,
+    pub tokens: TokenCounts,
+    pub total_tokens: u64,
+    pub token_share: f64,
+    pub cost: f64,
+    pub cost_share: f64,
+    pub estimated_pricing: bool,
+    pub missing_pricing: bool,
+}
+
+pub struct SessionSummary {
+    pub session_id: str,
+    pub agent: str,
+    pub tokens: TokenCounts,
+    pub total_tokens: u64,
+    pub cost: f64,
+    pub first_ts_ms: i64,
+    pub last_ts_ms: i64,
+    pub models: Vec<str>,
+}
+
+pub struct Totals {
+    pub calendar_days: u64,
+    pub active_days: u64,
+    pub tokens: TokenCounts,
+    pub total_tokens: u64,
+    pub cost: f64,
+    pub cache_hit_rate: f64,
+    pub daily_avg_tokens: f64,
+    pub daily_avg_cost: f64,
+    pub estimated_models: Vec<str>,
+    pub unpriced_models: Vec<str>,
+}
+
+pub struct CompareSummary {
+    pub key: str,
+    pub since: str,
+    pub until: str,
+    pub totals: Totals,
+}
+
+pub struct ScanStats {
+    pub total_files: u64 = 0,
+    pub pruned_files: u64 = 0,
+    pub selected_files: u64 = 0,
+    pub cache_hits: u64 = 0,
+    pub cache_misses: u64 = 0,
+    pub selected_bytes: u64 = 0,
+}
+
+pub struct ReportMeta {
+    pub elapsed_ms: u64,
+    pub ag_ms: u64,
+    pub claude_ms: u64,
+    pub cache_enabled: bool,
+    pub pruned: bool,
+    pub pricing_source: str,
+    pub ag_stats: ScanStats,
+    pub claude_stats: ScanStats,
+    pub warnings: Vec<str>,
+    pub session_counts: Vec<(str, u64)>,
+}
+
+pub struct Report {
+    pub command: Command,
+    pub range_name: str,
+    pub since: str,
+    pub until: str,
+    pub days: u64,
+    pub periods: Vec<PeriodRow>,
+    pub by_agent: Vec<AgentSummary>,
+    pub by_model: Vec<ModelSummary>,
+    pub sessions: Vec<SessionSummary>,
+    pub totals: Totals,
+    pub compares: Vec<CompareSummary>,
+    pub show_by_agent: bool,
+    pub show_breakdown: bool,
+    pub meta: ReportMeta,
+}

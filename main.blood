@@ -1,0 +1,519 @@
+namespace bccusage
+
+pub struct CliOptions {
+    pub command: Command = .Daily,
+    pub range_preset: RangePreset = .Week,
+    pub has_range_flag: bool = false,
+    pub since: Option<std.time.Date> = .None,
+    pub until: Option<std.time.Date> = .None,
+    pub compare: bool = false,
+    pub agent_spec: str = "auto",
+    pub by_agent: bool = false,
+    pub breakdown: bool = false,
+    pub top_n: u64 = 10,
+    pub format: OutputFormat = .Table,
+    pub no_cache: bool = false,
+    pub no_prune: bool = false,
+    pub offline: bool = false,
+    pub fresh_pricing: bool = false,
+    pub use_color: bool = true,
+    pub show_help: bool = false,
+    pub show_version: bool = false,
+}
+
+pub fn version_str() -> str {
+    "0.1.0"
+}
+
+priv fn help_text() -> str {
+    "bccusage ${version_str()} - 纯 Blood 原生多 Agent Token 用量统计工具\n\n用法:\n  bccusage [daily|weekly|monthly|session] [选项]\n\n选项:\n  --range <预设>        today | yesterday | week | last-week | 7d | 30d | month (默认 week)\n  --since <日期>        起始日期 (YYYY-MM-DD 或 YYYYMMDD)\n  --until <日期>        结束日期 (YYYY-MM-DD 或 YYYYMMDD)\n  --compare             对比上一周期（未完结周/月同时对比全周期）\n  --agent <列表>        auto | all | antigravity,claude\n  --by-agent            显示按 Agent 分布\n  --breakdown           显示按模型分布\n  --top <N>             session 模式下展示前 N 个高消耗会话 (默认 10)\n  --format <格式>       table | markdown | json (默认 table)\n  --no-cache            禁用 bsqlite 增量会话缓存\n  --no-prune            禁用按 mtime 剪枝历史文件\n  --offline             跳过联网拉取 LiteLLM 定价\n  --fresh-pricing       强制联网刷新 LiteLLM 定价\n  --no-color            关闭终端颜色\n  -h, --help            显示帮助\n  -v, --version         显示版本\n"
+}
+
+priv fn parse_range_preset(raw: str) -> Option<RangePreset> {
+    if (raw == "today") { return .Some(.Today) }
+    if (raw == "yesterday") { return .Some(.Yesterday) }
+    if (raw == "week") { return .Some(.Week) }
+    if (raw == "last-week") { return .Some(.LastWeek) }
+    if (raw == "7d") { return .Some(.Last7d) }
+    if (raw == "30d") { return .Some(.Last30d) }
+    if (raw == "month") { return .Some(.Month) }
+    .None
+}
+
+priv fn range_name_of(preset: RangePreset) -> str {
+    match (preset) {
+        .Today => "today",
+        .Yesterday => "yesterday",
+        .Week => "week",
+        .LastWeek => "last-week",
+        .Last7d => "7d",
+        .Last30d => "30d",
+        .Month => "month",
+    }
+}
+
+pub fn parse_cli_args(args: [str]) -> CliOptions fails { std.Malformed } {
+    let opts = CliOptions {}
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "-h" || a == "--help") {
+            opts.show_help = true
+            return opts
+        } else if (a == "-v" || a == "--version") {
+            opts.show_version = true
+            return opts
+        } else if (i == 0 && a == "daily") {
+            opts.command = .Daily
+        } else if (i == 0 && a == "weekly") {
+            opts.command = .Weekly
+        } else if (i == 0 && a == "monthly") {
+            opts.command = .Monthly
+        } else if (i == 0 && a == "session") {
+            opts.command = .Session
+        } else if (a == "--compare") {
+            opts.compare = true
+        } else if (a == "--by-agent") {
+            opts.by_agent = true
+        } else if (a == "--breakdown") {
+            opts.breakdown = true
+        } else if (a == "--no-cache") {
+            opts.no_cache = true
+        } else if (a == "--no-prune") {
+            opts.no_prune = true
+        } else if (a == "--offline") {
+            opts.offline = true
+        } else if (a == "--fresh-pricing") {
+            opts.fresh_pricing = true
+        } else if (a == "--no-color") {
+            opts.use_color = false
+        } else if (a == "--color") {
+            opts.use_color = true
+        } else if (a == "--range") {
+            i += 1
+            if (i >= args.len()) { fail std.Malformed { at: i } }
+            let .Some(p) = parse_range_preset(args[i]) else { fail std.Malformed { at: i } }
+            opts.range_preset = p
+            opts.has_range_flag = true
+        } else if (a == "--since") {
+            i += 1
+            if (i >= args.len()) { fail std.Malformed { at: i } }
+            opts.since = .Some(parse_flex_date(args[i])?)
+        } else if (a == "--until") {
+            i += 1
+            if (i >= args.len()) { fail std.Malformed { at: i } }
+            opts.until = .Some(parse_flex_date(args[i])?)
+        } else if (a == "--agent" || a == "--agents") {
+            i += 1
+            if (i >= args.len()) { fail std.Malformed { at: i } }
+            opts.agent_spec = args[i].clone()
+        } else if (a == "--top") {
+            i += 1
+            if (i >= args.len()) { fail std.Malformed { at: i } }
+            let n = std.num.parse_u64(args[i]) catch { _ => fail std.Malformed { at: i } }
+            opts.top_n = n
+        } else if (a == "--format") {
+            i += 1
+            if (i >= args.len()) { fail std.Malformed { at: i } }
+            let f = args[i]
+            if (f == "table") {
+                opts.format = .Table
+            } else if (f == "markdown" || f == "md") {
+                opts.format = .Markdown
+            } else if (f == "json") {
+                opts.format = .Json
+            } else {
+                fail std.Malformed { at: i }
+            }
+        } else {
+            fail std.Malformed { at: i }
+        }
+        i += 1
+    }
+    opts
+}
+
+priv fn parse_selected_agents(spec: str) -> Vec<str> {
+    if (spec == "auto" || spec == "all") {
+        return ["antigravity", "claude"]
+    }
+    let out: Vec<str> = []
+    for part in spec.split(",") {
+        if (parse_agent_kind(part) is .Some(kind)) {
+            let nm = agent_name(kind)
+            if (!out.contains(nm)) {
+                out.push(nm)
+            }
+        }
+    }
+    out
+}
+
+priv fn check_sandbox_denied(home: str, agents: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let denied: Vec<str> = []
+    if (home.is_empty()) {
+        return denied
+    }
+    for ag in agents {
+        let dir = if (ag == "antigravity") { "${home}/.gemini" } else { "${home}/.claude" }
+        let res = try std.sys.Fs.list(dir)
+        if (res is .Err(e)) {
+            if (e.kind is .Denied) {
+                denied.push("${ag}(${dir})")
+            }
+        }
+    }
+    denied
+}
+
+priv fn prune_missing_paths(
+    mut cache: UsageCache,
+    candidates: [str],
+) needs { std.sys.Fs } {
+    let to_delete: Vec<str> = []
+    for p in candidates {
+        let exists = std.sys.Fs.exists(p) catch { _ => true }
+        if (!exists) {
+            to_delete.push(p.clone())
+        }
+    }
+    if (!to_delete.is_empty()) {
+        let _ = try cache.prune_paths(to_delete.view_of())
+    }
+}
+
+priv fn load_antigravity_cached(
+    mut cache: UsageCache,
+    cutoff_ns: i64,
+    query_since_str: str,
+    query_until_str: str,
+    prune: bool,
+    zone_offset_s: i64,
+) -> (Vec<CachedAgg>, ScanStats, Vec<str>, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let timer = std.time.Timer.start()
+    let warnings: Vec<str> = []
+    let (cands, stats) = discover_antigravity_dbs(cutoff_ns, prune)
+    let all_aggs: Vec<CachedAgg> = []
+    let missed: Vec<AntigravityCandidate> = []
+    let allowed: Set<str> = Set.new()
+    let any_hit = false
+
+    for cand in cands {
+        let _ = allowed.insert(cand.fp.path.clone())
+        if (cache.matches(cand.fp)) {
+            stats.cache_hits += 1
+            any_hit = true
+        } else {
+            stats.cache_misses += 1
+            missed.push(cand.clone())
+        }
+    }
+    if (!missed.is_empty()) {
+        let fp_map: Map<str, FileFingerprint> = Map.new()
+        for m in missed {
+            fp_map.insert(m.fp.path.clone(), m.fp.clone())
+        }
+        let parsed = parse_antigravity_batch_parallel(missed, zone_offset_s)
+        let updates: Vec<(FileFingerprint, Vec<CachedAgg>)> = []
+        for p in parsed {
+            if (!p.ok) {
+                warnings.push("antigravity: ${p.path}: ${p.err}")
+                let _ = allowed.remove(p.path)
+                continue
+            }
+            if (fp_map.lookup(p.path) is .Some(fp)) {
+                updates.push((fp, p.aggs.clone()))
+            }
+        }
+        let sr = try cache.store_batch(updates)
+        if (sr is .Err(e)) {
+            warnings.push("cache write failed: ${bsqlite.error_text(e)}")
+        }
+    }
+    if (any_hit || !missed.is_empty()) {
+        let (cached, unlisted) = cache.load_all_aggs("antigravity", query_since_str, query_until_str, allowed)
+        std.Vec.append_move(mut all_aggs, move cached)
+        prune_missing_paths(mut cache, unlisted.view_of())
+    }
+    if (!prune) {
+        let orphans = cache.orphan_paths_for_agent("antigravity", allowed)
+        if (!orphans.is_empty()) {
+            let _ = try cache.prune_paths(orphans.view_of())
+        }
+    }
+    (all_aggs, stats, warnings, timer.elapsed_ms())
+}
+
+priv fn load_antigravity_nocache(
+    cutoff_ns: i64,
+    prune: bool,
+    zone_offset_s: i64,
+) -> (Vec<CachedAgg>, ScanStats, Vec<str>, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let timer = std.time.Timer.start()
+    let warnings: Vec<str> = []
+    let (cands, stats) = discover_antigravity_dbs(cutoff_ns, prune)
+    let all_aggs: Vec<CachedAgg> = []
+    stats.cache_misses = cands.len()
+    let parsed = parse_antigravity_batch_parallel(cands, zone_offset_s)
+    for p in parsed {
+        if (!p.ok) {
+            warnings.push("antigravity: ${p.path}: ${p.err}")
+            continue
+        }
+        std.Vec.append_move(mut all_aggs, p.aggs.clone())
+    }
+    (all_aggs, stats, warnings, timer.elapsed_ms())
+}
+
+priv fn load_claude_cached(
+    mut cache: UsageCache,
+    cutoff_ns: i64,
+    query_since_str: str,
+    query_until_str: str,
+    prune: bool,
+    zone_offset_s: i64,
+) -> (Vec<CachedAgg>, ScanStats, Vec<str>, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let timer = std.time.Timer.start()
+    let warnings: Vec<str> = []
+    let (cands, stats) = discover_claude_jsonl(cutoff_ns, prune)
+    let all_aggs: Vec<CachedAgg> = []
+    let missed: Vec<ClaudeCandidate> = []
+    let allowed: Set<str> = Set.new()
+    let any_hit = false
+
+    for cand in cands {
+        let _ = allowed.insert(cand.fp.path.clone())
+        if (cache.matches(cand.fp)) {
+            stats.cache_hits += 1
+            any_hit = true
+        } else {
+            stats.cache_misses += 1
+            missed.push(cand.clone())
+        }
+    }
+    if (!missed.is_empty()) {
+        let fp_map: Map<str, FileFingerprint> = Map.new()
+        for m in missed {
+            fp_map.insert(m.fp.path.clone(), m.fp.clone())
+        }
+        let parsed = parse_claude_batch_parallel(missed, zone_offset_s)
+        let updates: Vec<(FileFingerprint, Vec<CachedAgg>)> = []
+        for p in parsed {
+            if (!p.ok) {
+                warnings.push("claude: ${p.path}: ${p.err}")
+                let _ = allowed.remove(p.path)
+                continue
+            }
+            if (fp_map.lookup(p.path) is .Some(fp)) {
+                updates.push((fp, p.aggs.clone()))
+            }
+        }
+        let sr = try cache.store_batch(updates)
+        if (sr is .Err(e)) {
+            warnings.push("cache write failed: ${bsqlite.error_text(e)}")
+        }
+    }
+    if (any_hit || !missed.is_empty()) {
+        let (cached, unlisted) = cache.load_all_aggs("claude", query_since_str, query_until_str, allowed)
+        std.Vec.append_move(mut all_aggs, move cached)
+        prune_missing_paths(mut cache, unlisted.view_of())
+    }
+    if (!prune) {
+        let orphans = cache.orphan_paths_for_agent("claude", allowed)
+        if (!orphans.is_empty()) {
+            let _ = try cache.prune_paths(orphans.view_of())
+        }
+    }
+    (all_aggs, stats, warnings, timer.elapsed_ms())
+}
+
+priv fn load_claude_nocache(
+    cutoff_ns: i64,
+    prune: bool,
+    zone_offset_s: i64,
+) -> (Vec<CachedAgg>, ScanStats, Vec<str>, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let timer = std.time.Timer.start()
+    let warnings: Vec<str> = []
+    let (cands, stats) = discover_claude_jsonl(cutoff_ns, prune)
+    let all_aggs: Vec<CachedAgg> = []
+    stats.cache_misses = cands.len()
+    let parsed = parse_claude_batch_parallel(cands, zone_offset_s)
+    for p in parsed {
+        if (!p.ok) {
+            warnings.push("claude: ${p.path}: ${p.err}")
+            continue
+        }
+        std.Vec.append_move(mut all_aggs, p.aggs.clone())
+    }
+    (all_aggs, stats, warnings, timer.elapsed_ms())
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    provide { std.tasks.PoolTasks } {
+        let total_timer = std.time.Timer.start()
+        let args = std.os.args()
+        let opts_res = try parse_cli_args(args.view_of())
+        let .Ok(opts) = opts_res else {
+            std.sys.Stdio.eprintln("参数错误。运行 `bccusage --help` 查看用法。")
+            return 1
+        }
+        if (opts.show_help) {
+            let _ = std.sys.Stdio.write_out(help_text()) catch { _ => return 1 }
+            return 0
+        }
+        if (opts.show_version) {
+            let _ = std.sys.Stdio.write_out("bccusage ${version_str()}\n") catch { _ => return 1 }
+            return 0
+        }
+
+        let agents = parse_selected_agents(opts.agent_spec)
+        if (agents.is_empty()) {
+            std.sys.Stdio.eprintln("未识别到支持的 Agent。当前支持 antigravity, claude。")
+            return 1
+        }
+
+        let home = std.sys.Env.var("HOME") ?? ""
+        let denied = check_sandbox_denied(home, agents.view_of())
+        if (denied.len() == agents.len() && !denied.is_empty()) {
+            std.sys.Stdio.eprintln("SANDBOX_BLOCKED: 无法读取日志目录（${join_strs(denied.view_of(), ", ")}），请在关闭沙箱后重试。")
+            return 2
+        }
+
+        let now_ts = std.sys.Clock.wall()
+        let zone_offset_s = std.sys.Clock.zone_offset(now_ts) catch { _ => 28800 }
+        let today = std.time.at_offset(now_ts, zone_offset_s).date
+
+        let primary = match ((opts.since, opts.until)) {
+            (.Some(s), .Some(u)) => make_date_range(s, u),
+            (.Some(s), .None) => make_date_range(s, today),
+            (.None, .Some(u)) => make_date_range(u, u),
+            (.None, .None) => compute_range(opts.range_preset, today),
+        }
+        if (primary.days == 0) {
+            std.sys.Stdio.eprintln("错误：起始日期晚于结束日期。")
+            return 1
+        }
+
+        let preset_opt: Option<RangePreset> = if (opts.since is .None && opts.until is .None) {
+            .Some(opts.range_preset)
+        } else {
+            .None
+        }
+        let compare_windows: Vec<CompareWindow> = if (opts.compare) {
+            compute_compare_windows(primary, preset_opt)
+        } else {
+            []
+        }
+
+        let query_since = primary.since
+        for cw in compare_windows {
+            if (std.time.days_from_civil(cw.range.since) < std.time.days_from_civil(query_since)) {
+                query_since = cw.range.since
+            }
+        }
+
+        // 剪枝阈值提前 1 天，避免 UTC/本地时区跨日漏算
+        let cutoff_date = std.time.add_days(query_since, -1)
+        let cutoff_days = std.time.days_from_civil(cutoff_date)
+        let cutoff_ns = (cutoff_days * 86_400 - zone_offset_s) * 1_000_000_000
+        let prune = !opts.no_prune
+        let use_cache = !opts.no_cache
+        let cache_dir = if (home.is_empty()) { "/tmp/bccusage-cache" } else { std.path.join(home, ".cache/bccusage") }
+        let cache_path = std.path.join(cache_dir, "index.db")
+
+        let warnings: Vec<str> = []
+        for d in denied {
+            warnings.push("无权限已跳过：${d}")
+        }
+
+        let all_aggs: Vec<CachedAgg> = []
+        let ag_stats = ScanStats {}
+        let cl_stats = ScanStats {}
+        let ag_ms: u64 = 0
+        let cl_ms: u64 = 0
+
+        let run_ag = agents.contains("antigravity")
+        let run_cl = agents.contains("claude")
+        let query_since_str = std.time.format_date(query_since)
+        let query_until_str = std.time.format_date(primary.until)
+        let cache_used = false
+        if (use_cache) {
+            match (try UsageCache.open(cache_path)) {
+                .Ok(cache) => {
+                    cache_used = true
+                    if (run_ag) {
+                        let (a_aggs, a_stats, a_warns, ms) = load_antigravity_cached(mut cache, cutoff_ns, query_since_str, query_until_str, prune, zone_offset_s)
+                        ag_stats = a_stats
+                        ag_ms = ms
+                        std.Vec.append_move(mut all_aggs, move a_aggs)
+                        std.Vec.append_move(mut warnings, move a_warns)
+                    }
+                    if (run_cl) {
+                        let (c_aggs, c_stats, c_warns, ms) = load_claude_cached(mut cache, cutoff_ns, query_since_str, query_until_str, prune, zone_offset_s)
+                        cl_stats = c_stats
+                        cl_ms = ms
+                        std.Vec.append_move(mut all_aggs, move c_aggs)
+                        std.Vec.append_move(mut warnings, move c_warns)
+                    }
+                    UsageCache.close(move cache)
+                },
+                .Err(e) => {
+                    warnings.push("cache disabled (open failed): ${bsqlite.error_text(e)}")
+                },
+            }
+        }
+        if (!cache_used) {
+            if (run_ag) {
+                let (a_aggs, a_stats, a_warns, ms) = load_antigravity_nocache(cutoff_ns, prune, zone_offset_s)
+                ag_stats = a_stats
+                ag_ms = ms
+                std.Vec.append_move(mut all_aggs, move a_aggs)
+                std.Vec.append_move(mut warnings, move a_warns)
+            }
+            if (run_cl) {
+                let (c_aggs, c_stats, c_warns, ms) = load_claude_nocache(cutoff_ns, prune, zone_offset_s)
+                cl_stats = c_stats
+                cl_ms = ms
+                std.Vec.append_move(mut all_aggs, move c_aggs)
+                std.Vec.append_move(mut warnings, move c_warns)
+            }
+        }
+
+        let needed_prices = collect_needed_price_keys(all_aggs.view_of())
+        let prices = load_price_table(cache_dir, now_ts.ns, opts.offline, opts.fresh_pricing, needed_prices)
+        let meta = ReportMeta {
+            elapsed_ms: total_timer.elapsed_ms(),
+            ag_ms: ag_ms,
+            claude_ms: cl_ms,
+            cache_enabled: use_cache,
+            pruned: prune,
+            pricing_source: prices.source.clone(),
+            ag_stats: ag_stats,
+            claude_stats: cl_stats,
+            warnings: warnings,
+            session_counts: [],
+        }
+        let rng_name = if (preset_opt is .Some(p)) { range_name_of(p) } else { "custom" }
+        let report = build_report(
+            opts.command,
+            rng_name,
+            primary,
+            compare_windows.view_of(),
+            all_aggs.view_of(),
+            prices,
+            agents.view_of(),
+            opts.top_n,
+            opts.by_agent || (opts.format is .Markdown),
+            opts.breakdown || (opts.format is .Markdown),
+            move meta,
+        )
+
+        let out_str = match (opts.format) {
+            .Table => render_table(report, zone_offset_s, opts.use_color),
+            .Markdown => render_markdown(report, zone_offset_s),
+            .Json => render_json(report, zone_offset_s),
+        }
+        let _ = std.sys.Stdio.write_out(out_str) catch { _ => return 1 }
+        0
+    }
+}

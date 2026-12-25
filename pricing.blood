@@ -1,0 +1,441 @@
+namespace bccusage
+
+pub struct PriceTable {
+    pub entries: Map<str, PriceSpec>,
+    pub source: str,
+}
+
+const LITELLM_URL: str = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+const PRICE_TTL_NS: i64 = 86_400_000_000_000
+const PICO_SCALE: f64 = 1_000_000_000_000.0
+const COMPACT_PRICE_VER: str = "v1"
+
+priv fn to_pico(val: f64) -> u64 {
+    if (val <= 0.0) {
+        return 0
+    }
+    (val * PICO_SCALE + 0.5).to_u64()
+}
+
+priv fn from_pico(raw: str) -> f64 {
+    let n = std.num.parse_u64(raw) catch { _ => 0 }
+    n.to_f64() / PICO_SCALE
+}
+
+pub fn collect_needed_price_keys(aggs: [CachedAgg]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let suffixes: Vec<str> = ["-high", "-medium", "-low", "-xhigh", "-thinking"]
+    for a in aggs {
+        if (a.model.is_empty()) { continue }
+        let _ = out.insert(a.model.clone())
+        if (a.model.contains("-tiered-")) {
+            let idx = a.model.find("-tiered-") catch { _ => 0 }
+            if (idx > 0) {
+                let _ = out.insert(a.model[0..idx].clone())
+            }
+        }
+        for sfx in suffixes {
+            if (a.model.ends_with(sfx) && a.model.len() > sfx.len()) {
+                let _ = out.insert(a.model[0..(a.model.len() - sfx.len())].clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn contains_tab_or_nl(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b == 9u8 || b == 10u8 || b == 13u8) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_compact_line(mut buf: std.bytes.Bytes, key: str, spec: PriceSpec) {
+    buf.push_str(key)
+    buf.push_byte(9u8)
+    buf.push_u64(to_pico(spec.input_per_tok))
+    buf.push_byte(9u8)
+    buf.push_u64(to_pico(spec.output_per_tok))
+    buf.push_byte(9u8)
+    buf.push_u64(to_pico(spec.cache_create_per_tok))
+    buf.push_byte(9u8)
+    buf.push_u64(to_pico(spec.cache_create_1h_per_tok))
+    buf.push_byte(9u8)
+    buf.push_u64(to_pico(spec.cache_read_per_tok))
+    buf.push_byte(9u8)
+    buf.push_u64(spec.tiered_threshold)
+    buf.push_byte(9u8)
+    buf.push_u64(to_pico(spec.input_per_tok_above))
+    buf.push_byte(9u8)
+    buf.push_u64(to_pico(spec.output_per_tok_above))
+    buf.push_byte(9u8)
+    buf.push_u64(to_pico(spec.cache_create_per_tok_above))
+    buf.push_byte(9u8)
+    buf.push_u64(to_pico(spec.cache_create_1h_per_tok_above))
+    buf.push_byte(9u8)
+    buf.push_u64(to_pico(spec.cache_read_per_tok_above))
+    buf.push_byte(10u8)
+}
+
+priv fn save_and_filter_compact(
+    compact_path: str,
+    src_mtime_ns: i64,
+    src_size: u64,
+    move full: Map<str, PriceSpec>,
+    needed: Set<str>,
+) -> Map<str, PriceSpec> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(262144)
+    buf.push_str("${COMPACT_PRICE_VER}\t${src_mtime_ns}\t${src_size}\n")
+    let filtered: Map<str, PriceSpec> = Map.new()
+    let entries = full.into_entries()
+    while ((try entries.pop()).ok() is .Some(pair)) {
+        if (contains_tab_or_nl(pair.0)) { continue }
+        push_compact_line(mut buf, pair.0, pair.1)
+        if (needed.contains(pair.0)) {
+            filtered.insert(pair.0, pair.1)
+        }
+    }
+    let _ = try std.sys.Fs.write(compact_path, std.bytes.Bytes.into_vec(move buf))
+    filtered
+}
+
+priv fn parse_compact_spec(rest: str) -> Option<PriceSpec> {
+    let cols: Vec<str> = []
+    for part in rest.split("\t") {
+        cols.push(part.clone())
+    }
+    if (cols.len() < 11) {
+        return .None
+    }
+    .Some(
+        PriceSpec {
+            input_per_tok: from_pico(cols[0]),
+            output_per_tok: from_pico(cols[1]),
+            cache_create_per_tok: from_pico(cols[2]),
+            cache_create_1h_per_tok: from_pico(cols[3]),
+            cache_read_per_tok: from_pico(cols[4]),
+            tiered_threshold: std.num.parse_u64(cols[5]) catch { _ => 0 },
+            input_per_tok_above: from_pico(cols[6]),
+            output_per_tok_above: from_pico(cols[7]),
+            cache_create_per_tok_above: from_pico(cols[8]),
+            cache_create_1h_per_tok_above: from_pico(cols[9]),
+            cache_read_per_tok_above: from_pico(cols[10]),
+            estimated: false,
+        },
+    )
+}
+
+priv fn load_compact_prices_filtered(
+    compact_path: str,
+    src_mtime_ns: i64,
+    src_size: u64,
+    needed: Set<str>,
+) -> Option<Map<str, PriceSpec>> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(compact_path) catch { _ => return .None }
+    let data = raw.view_of()
+    let n = data.len()
+    if (n == 0) {
+        return .None
+    }
+    let hdr_end: u64 = 0
+    while (hdr_end < n && data[hdr_end] != 10u8) {
+        hdr_end += 1
+    }
+    let hdr = std.text.from_utf8_slice(data[0..hdr_end]) catch { _ => return .None }
+    let expected = "${COMPACT_PRICE_VER}\t${src_mtime_ns}\t${src_size}"
+    if (hdr != expected) {
+        return .None
+    }
+    let out: Map<str, PriceSpec> = Map.new()
+    if (needed.is_empty()) {
+        return .Some(out)
+    }
+    let pos: u64 = hdr_end + 1
+    while (pos < n) {
+        let end = pos
+        while (end < n && data[end] != 10u8) {
+            end += 1
+        }
+        let tab = pos
+        while (tab < end && data[tab] != 9u8) {
+            tab += 1
+        }
+        if (tab > pos && tab < end) {
+            let key = std.text.from_utf8_slice(data[pos..tab]) catch { _ => "" }
+            if (!key.is_empty() && needed.contains(key)) {
+                let rest = std.text.from_utf8_slice(data[(tab + 1)..end]) catch { _ => "" }
+                if (parse_compact_spec(rest) is .Some(spec)) {
+                    out.insert(key, spec)
+                }
+            }
+        }
+        pos = end + 1
+    }
+    .Some(out)
+}
+
+priv fn std_gemini_spec(inp_m: f64, out_m: f64, cr_m: f64, estimated: bool) -> PriceSpec {
+    PriceSpec {
+        input_per_tok: inp_m / 1_000_000.0,
+        output_per_tok: out_m / 1_000_000.0,
+        cache_create_per_tok: inp_m * 1.25 / 1_000_000.0,
+        cache_create_1h_per_tok: inp_m * 1.25 / 1_000_000.0,
+        cache_read_per_tok: cr_m / 1_000_000.0,
+        estimated: estimated,
+    }
+}
+
+priv fn std_claude_spec(inp_m: f64, out_m: f64, cc_m: f64, cc1h_m: f64, cr_m: f64) -> PriceSpec {
+    PriceSpec {
+        input_per_tok: inp_m / 1_000_000.0,
+        output_per_tok: out_m / 1_000_000.0,
+        cache_create_per_tok: cc_m / 1_000_000.0,
+        cache_create_1h_per_tok: cc1h_m / 1_000_000.0,
+        cache_read_per_tok: cr_m / 1_000_000.0,
+        estimated: false,
+    }
+}
+
+pub fn static_fallback_prices() -> Map<str, PriceSpec> {
+    let m: Map<str, PriceSpec> = Map.new()
+    m.insert("gemini-4-neon", std_gemini_spec(3.0, 15.0, 0.15, false))
+    m.insert("gemini-4-helium", std_gemini_spec(1.5, 7.5, 0.075, false))
+    m.insert("gemini-4-carbon", std_gemini_spec(4.0, 20.0, 0.20, false))
+    m.insert("gemini-4-hydrogen", std_gemini_spec(1.5, 7.5, 0.075, false))
+    m.insert("gemini-4-hydrogen-tiered-high", std_gemini_spec(1.5, 7.5, 0.075, true))
+    m.insert("claude-opus-5-6", std_claude_spec(4.0, 20.0, 5.0, 8.0, 0.20))
+    m.insert("claude-opus-5-5", std_claude_spec(4.0, 20.0, 5.0, 8.0, 0.20))
+    m.insert("claude-sonnet-5-5", std_claude_spec(2.0, 10.0, 2.5, 4.0, 0.10))
+    m.insert("claude-opus-4-6", std_claude_spec(5.0, 25.0, 6.25, 10.0, 0.50))
+    m.insert("claude-sonnet-4-6", std_claude_spec(3.0, 15.0, 3.75, 6.0, 0.30))
+    m
+}
+
+priv fn strip_known_prefix(key: str) -> str {
+    let prefixes: Vec<str> = ["vertex_ai/", "gemini/", "anthropic/", "google/"]
+    for p in prefixes {
+        if (key.starts_with(p) && key.len() > p.len()) {
+            return key[p.len()..].clone()
+        }
+    }
+    key.clone()
+}
+
+pub fn parse_litellm_prices(bytes: [u8]) -> Map<str, PriceSpec> {
+    let out: Map<str, PriceSpec> = Map.new()
+    let aliases: Vec<(str, str)> = []
+    let cur = std.json.Cursor.new(bytes)
+    let seen_ok = true
+    while (seen_ok) {
+        let f_opt = cur.next_field() catch { _ => .None }
+        let .Some(f) = f_opt else { break }
+        let raw_key = f.key_str() catch { _ => continue }
+        if (raw_key == "sample_spec") { continue }
+        let val = f.value
+        let alias_opt = val.opt_str("alias_of") catch { _ => .None }
+        if (alias_opt is .Some(target)) {
+            if (!target.is_empty()) {
+                aliases.push((raw_key.clone(), target))
+            }
+            continue
+        }
+        let inp_opt = val.opt_f64("input_cost_per_token") catch { _ => .None }
+        let out_opt = val.opt_f64("output_cost_per_token") catch { _ => .None }
+        let .Some(inp) = inp_opt else { continue }
+        let out_p = out_opt ?? 0.0
+        let cc_p = (val.opt_f64("cache_creation_input_token_cost") catch { _ => .None }) ?? inp
+        let cc1h_p = (val.opt_f64("cache_creation_input_token_cost_above_1hr") catch { _ => .None }) ?? cc_p
+        let cr_p = (val.opt_f64("cache_read_input_token_cost") catch { _ => .None }) ?? 0.0
+
+        let inp_above = (val.opt_f64("input_cost_per_token_above_200k_tokens") catch { _ => .None }) ?? 0.0
+        let out_above = (val.opt_f64("output_cost_per_token_above_200k_tokens") catch { _ => .None }) ?? out_p
+        let cc_above = (val.opt_f64("cache_creation_input_token_cost_above_200k_tokens") catch { _ => .None }) ?? inp_above
+        let cc1h_above = (val.opt_f64("cache_creation_input_token_cost_above_1hr_above_200k_tokens") catch { _ => .None }) ?? cc_above
+        let cr_above = (val.opt_f64("cache_read_input_token_cost_above_200k_tokens") catch { _ => .None }) ?? cr_p
+        let threshold: u64 = if (inp_above > 0.0) { 200_000 } else { 0 }
+
+        let spec = PriceSpec {
+            input_per_tok: inp,
+            output_per_tok: out_p,
+            cache_create_per_tok: cc_p,
+            cache_create_1h_per_tok: cc1h_p,
+            cache_read_per_tok: cr_p,
+            tiered_threshold: threshold,
+            input_per_tok_above: inp_above,
+            output_per_tok_above: out_above,
+            cache_create_per_tok_above: cc_above,
+            cache_create_1h_per_tok_above: cc1h_above,
+            cache_read_per_tok_above: cr_above,
+            estimated: false,
+        }
+        out.insert(raw_key.clone(), spec)
+        let bare = strip_known_prefix(raw_key)
+        if (bare != raw_key && !out.contains(bare)) {
+            out.insert(bare, spec)
+        }
+    }
+
+    // 解析 alias_of（最多两跳）
+    for _pass in 0..2 {
+        for pair in aliases {
+            if (out.contains(pair.0)) { continue }
+            if (out.lookup(pair.1) is .Some(spec)) {
+                out.insert(pair.0.clone(), spec)
+                let bare = strip_known_prefix(pair.0)
+                if (bare != pair.0 && !out.contains(bare)) {
+                    out.insert(bare, spec)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn merge_fallback(mut primary: Map<str, PriceSpec>, move fallback: Map<str, PriceSpec>) {
+    let entries = fallback.into_entries()
+    while ((try entries.pop()).ok() is .Some(pair)) {
+        if (!primary.contains(pair.0)) {
+            primary.insert(pair.0, pair.1)
+        }
+    }
+}
+
+priv fn fetch_litellm_remote() -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live } {
+        let req = http.ClientRequest.get(LITELLM_URL)
+        let req2 = req.with_max_response_bytes(32 * 1024 * 1024)
+        let res = try http.Client.execute(req2)
+        match (res) {
+            .Ok(resp) => {
+                if (resp.status == 200 && resp.body.len() > 1000) {
+                    return .Some(resp.body)
+                }
+                .None
+            },
+            .Err(_) => .None,
+        }
+    }
+}
+
+pub fn load_price_table(
+    cache_dir: str,
+    now_ns: i64,
+    offline: bool,
+    fresh_pricing: bool,
+    needed: Set<str>,
+) -> PriceTable needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let cache_path = std.path.join(cache_dir, "litellm_prices.json")
+    let compact_path = std.path.join(cache_dir, "litellm_prices_compact.tsv")
+    let has_cache = false
+    let cache_fresh = false
+    let src_mtime_ns: i64 = 0
+    let src_size: u64 = 0
+    let st_res = try std.sys.Fs.stat(cache_path)
+    if (st_res is .Ok(st)) {
+        if (st.len > 1000) {
+            has_cache = true
+            src_mtime_ns = st.modified.ns
+            src_size = st.len
+            let age = if (now_ns > st.modified.ns) { now_ns - st.modified.ns } else { 0 }
+            cache_fresh = age < PRICE_TTL_NS
+        }
+    }
+
+    let source = "static-fallback"
+    let loaded: Map<str, PriceSpec> = Map.new()
+
+    if (!fresh_pricing && has_cache && (offline || cache_fresh)) {
+        if (load_compact_prices_filtered(compact_path, src_mtime_ns, src_size, needed) is .Some(cm)) {
+            loaded = move cm
+            source = if (offline) { "litellm-cache(offline)" } else { "litellm-cache" }
+        } else {
+            let raw = std.sys.Fs.read(cache_path) catch { _ => [] }
+            if (!raw.is_empty()) {
+                let full = parse_litellm_prices(raw.view_of())
+                loaded = save_and_filter_compact(compact_path, src_mtime_ns, src_size, move full, needed)
+                source = if (offline) { "litellm-cache(offline)" } else { "litellm-cache" }
+            }
+        }
+    } else if (!offline) {
+        if (fetch_litellm_remote() is .Some(body)) {
+            let _ = try std.sys.Fs.make_dir_all(cache_dir)
+            let _ = try std.sys.Fs.write(cache_path, body.clone())
+            let new_mtime: i64 = now_ns
+            let new_size: u64 = body.len()
+            if ((try std.sys.Fs.stat(cache_path)) is .Ok(nst)) {
+                new_mtime = nst.modified.ns
+                new_size = nst.len
+            }
+            let full = parse_litellm_prices(body.view_of())
+            loaded = save_and_filter_compact(compact_path, new_mtime, new_size, move full, needed)
+            source = "litellm-live"
+        } else if (has_cache) {
+            if (load_compact_prices_filtered(compact_path, src_mtime_ns, src_size, needed) is .Some(cm)) {
+                loaded = move cm
+                source = "litellm-cache(stale)"
+            } else {
+                let raw = std.sys.Fs.read(cache_path) catch { _ => [] }
+                if (!raw.is_empty()) {
+                    let full = parse_litellm_prices(raw.view_of())
+                    loaded = save_and_filter_compact(compact_path, src_mtime_ns, src_size, move full, needed)
+                    source = "litellm-cache(stale)"
+                }
+            }
+        }
+    }
+
+    // 作为兜底：仅补齐 LiteLLM 未收录的内置模型
+    let fb = static_fallback_prices()
+    merge_fallback(mut loaded, move fb)
+    PriceTable { entries: loaded, source: source }
+}
+
+pub fn lookup_price(table: PriceTable, model: str) -> Option<PriceSpec> {
+    if (table.entries.lookup(model) is .Some(spec)) {
+        return .Some(spec)
+    }
+    if (model.contains("-tiered-")) {
+        let idx = model.find("-tiered-") catch { _ => return .None }
+        let base = model[0..idx].clone()
+        if (table.entries.lookup(base) is .Some(spec)) {
+            let est = spec
+            est.estimated = true
+            return .Some(est)
+        }
+    }
+    let suffixes: Vec<str> = ["-high", "-medium", "-low", "-xhigh", "-thinking"]
+    for sfx in suffixes {
+        if (model.ends_with(sfx) && model.len() > sfx.len()) {
+            let base = model[0..(model.len() - sfx.len())].clone()
+            if (table.entries.lookup(base) is .Some(spec)) {
+                let est = spec
+                est.estimated = true
+                return .Some(est)
+            }
+        }
+    }
+    .None
+}
+
+pub fn calculate_cost(spec: PriceSpec, tokens: TokenCounts) -> f64 {
+    let prompt_ctx = tokens.input + tokens.cache_creation + tokens.cache_read
+    let use_tiered = spec.tiered_threshold > 0 && prompt_ctx > spec.tiered_threshold && spec.input_per_tok_above > 0.0
+    let p_in = if (use_tiered) { spec.input_per_tok_above } else { spec.input_per_tok }
+    let p_out = if (use_tiered) { spec.output_per_tok_above } else { spec.output_per_tok }
+    let p_cc = if (use_tiered) { spec.cache_create_per_tok_above } else { spec.cache_create_per_tok }
+    let p_cc1h = if (use_tiered) { spec.cache_create_1h_per_tok_above } else { spec.cache_create_1h_per_tok }
+    let p_cr = if (use_tiered) { spec.cache_read_per_tok_above } else { spec.cache_read_per_tok }
+
+    let cc_1h = tokens.cache_creation_1h
+    let cc_5m: u64 = if (tokens.cache_creation >= cc_1h) { tokens.cache_creation - cc_1h } else { 0 }
+    let bill_out = tokens.output + tokens.reasoning
+
+    tokens.input.to_f64() * p_in
+        + bill_out.to_f64() * p_out
+        + cc_5m.to_f64() * p_cc
+        + cc_1h.to_f64() * (if (p_cc1h > 0.0) { p_cc1h } else { p_cc })
+        + tokens.cache_read.to_f64() * p_cr
+}

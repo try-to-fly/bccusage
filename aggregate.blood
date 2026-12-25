@@ -1,0 +1,405 @@
+namespace bccusage
+
+priv fn compute_cost_entry(prices: PriceTable, model: str, tokens: TokenCounts) -> (f64, bool, bool) {
+    match (lookup_price(prices, model)) {
+        .Some(spec) => (calculate_cost(spec, tokens), spec.estimated, false),
+        .None => (0.0, false, true),
+    }
+}
+
+priv fn slice_contains_str(items: [str], target: str) -> bool {
+    for x in items {
+        if (x == target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn insert_unique_str(mut vec: Vec<str>, s: str) {
+    if (!vec.contains(s)) {
+        vec.push(s.clone())
+    }
+}
+
+priv fn add_model_breakdown(
+    mut map: Map<str, ModelBreakdown>,
+    model: str,
+    tokens: TokenCounts,
+    cost: f64,
+    est: bool,
+    miss: bool,
+) {
+    if (map.get_view(model) is .Some(ex)) {
+        let updated = ModelBreakdown {
+            model: ex.model.clone(),
+            tokens: tokens_add(ex.tokens, tokens),
+            cost: ex.cost + cost,
+            estimated_pricing: ex.estimated_pricing || est,
+            missing_pricing: ex.missing_pricing || miss,
+        }
+        map.insert(model.clone(), move updated)
+    } else {
+        map.insert(
+            model.clone(),
+            ModelBreakdown {
+                model: model.clone(),
+                tokens: tokens,
+                cost: cost,
+                estimated_pricing: est,
+                missing_pricing: miss,
+            },
+        )
+    }
+}
+
+priv fn sort_model_breakdowns(mut list: Vec<ModelBreakdown>) {
+    list.sort_by { a, b =>
+        if (a.cost > b.cost) {
+            return .Less
+        }
+        if (a.cost < b.cost) {
+            return .Greater
+        }
+        let ta = tokens_total(a.tokens)
+        let tb = tokens_total(b.tokens)
+        if (ta > tb) {
+            return .Less
+        }
+        if (ta < tb) {
+            return .Greater
+        }
+        .Equal
+    }
+}
+
+priv fn period_key_and_label(cmd: Command, local_date: str) -> (str, str) {
+    match (cmd) {
+        .Daily => (local_date.clone(), date_weekday_cn(local_date)),
+        .Weekly => (week_start_str(local_date), "周"),
+        .Monthly => (month_key_str(local_date), "月"),
+        .Session => (local_date.clone(), date_weekday_cn(local_date)),
+    }
+}
+
+pub fn aggregate_totals_for_window(
+    aggs: [CachedAgg],
+    prices: PriceTable,
+    range: DateRange,
+    allowed_agents: [str],
+) -> Totals {
+    let since_s = std.time.format_date(range.since)
+    let until_s = std.time.format_date(range.until)
+    let days_seen: Set<str> = Set.new()
+    let est_set: Set<str> = Set.new()
+    let miss_set: Set<str> = Set.new()
+    let tot_tokens = tokens_zero()
+    let tot_cost: f64 = 0.0
+    let seen_dedup: Set<str> = Set.new()
+
+    for a in aggs {
+        if (a.local_date < since_s || a.local_date > until_s) { continue }
+        if (!allowed_agents.is_empty() && !slice_contains_str(allowed_agents, a.agent)) { continue }
+        if (!a.dedup_key.is_empty()) {
+            let dk = "${a.agent}\n${a.dedup_key}"
+            if (!seen_dedup.insert(dk)) { continue }
+        }
+        let _ = days_seen.insert(a.local_date.clone())
+        tot_tokens = tokens_add(tot_tokens, a.tokens)
+        let (cost, est, miss) = compute_cost_entry(prices, a.model, a.tokens)
+        tot_cost += cost
+        if (est) { let _ = est_set.insert(a.model.clone()) }
+        if (miss) { let _ = miss_set.insert(a.model.clone()) }
+    }
+
+    let tot_all = tokens_total(tot_tokens)
+    let cal_days = if (range.days > 0) { range.days } else { 1 }
+    let est_vec: Vec<str> = []
+    for m in est_set.items_view() { est_vec.push(m.clone()) }
+    est_vec.sort()
+    let miss_vec: Vec<str> = []
+    for m in miss_set.items_view() { miss_vec.push(m.clone()) }
+    miss_vec.sort()
+
+    Totals {
+        calendar_days: range.days,
+        active_days: days_seen.len(),
+        tokens: tot_tokens,
+        total_tokens: tot_all,
+        cost: tot_cost,
+        cache_hit_rate: tokens_cache_hit_rate(tot_tokens),
+        daily_avg_tokens: tot_all.to_f64() / cal_days.to_f64(),
+        daily_avg_cost: tot_cost / cal_days.to_f64(),
+        estimated_models: est_vec,
+        unpriced_models: miss_vec,
+    }
+}
+
+pub fn build_report(
+    command: Command,
+    range_name: str,
+    primary: DateRange,
+    compare_windows: [CompareWindow],
+    aggs: [CachedAgg],
+    prices: PriceTable,
+    allowed_agents: [str],
+    top_n: u64,
+    show_by_agent: bool,
+    show_breakdown: bool,
+    move meta: ReportMeta,
+) -> Report {
+    let since_s = std.time.format_date(primary.since)
+    let until_s = std.time.format_date(primary.until)
+
+    let period_tokens: Map<str, (str, TokenCounts, f64, Vec<str>)> = Map.new()
+    let period_models: Map<str, Map<str, ModelBreakdown>> = Map.new()
+    let agent_acc: Map<str, (TokenCounts, f64, Set<str>)> = Map.new()
+    let model_acc: Map<str, (TokenCounts, f64, Set<str>, bool, bool)> = Map.new()
+    let sess_acc: Map<str, (str, str, TokenCounts, f64, i64, i64, Vec<str>)> = Map.new()
+
+    let days_seen: Set<str> = Set.new()
+    let est_set: Set<str> = Set.new()
+    let miss_set: Set<str> = Set.new()
+    let tot_tokens = tokens_zero()
+    let tot_cost: f64 = 0.0
+    let seen_dedup: Set<str> = Set.new()
+
+    for a in aggs {
+        if (a.local_date < since_s || a.local_date > until_s) { continue }
+        if (!allowed_agents.is_empty() && !slice_contains_str(allowed_agents, a.agent)) { continue }
+        if (!a.dedup_key.is_empty()) {
+            let dk = "${a.agent}\n${a.dedup_key}"
+            if (!seen_dedup.insert(dk)) { continue }
+        }
+
+        let _ = days_seen.insert(a.local_date.clone())
+        let (cost, est, miss) = compute_cost_entry(prices, a.model, a.tokens)
+        tot_tokens = tokens_add(tot_tokens, a.tokens)
+        tot_cost += cost
+        if (est) { let _ = est_set.insert(a.model.clone()) }
+        if (miss) { let _ = miss_set.insert(a.model.clone()) }
+
+        // Period aggregation
+        let (pkey, plabel) = period_key_and_label(command, a.local_date)
+        if (period_tokens.get_view(pkey) is .Some(ex)) {
+            let agents_v = ex.3.clone()
+            insert_unique_str(mut agents_v, a.agent.clone())
+            agents_v.sort()
+            period_tokens.insert(
+                pkey.clone(),
+                (ex.0.clone(), tokens_add(ex.1, a.tokens), ex.2 + cost, agents_v),
+            )
+        } else {
+            period_tokens.insert(pkey.clone(), (plabel, a.tokens, cost, [a.agent.clone()]))
+        }
+        let pm = period_models.remove(pkey) ?? Map.new()
+        add_model_breakdown(mut pm, a.model, a.tokens, cost, est, miss)
+        period_models.insert(pkey.clone(), move pm)
+
+        // Agent summary
+        if (agent_acc.remove(a.agent) is .Some(ex)) {
+            let ds = ex.2
+            let _ = ds.insert(a.local_date.clone())
+            agent_acc.insert(a.agent.clone(), (tokens_add(ex.0, a.tokens), ex.1 + cost, ds))
+        } else {
+            let ds: Set<str> = Set.new()
+            let _ = ds.insert(a.local_date.clone())
+            agent_acc.insert(a.agent.clone(), (a.tokens, cost, ds))
+        }
+
+        // Model summary
+        if (model_acc.remove(a.model) is .Some(ex)) {
+            let ds = ex.2
+            let _ = ds.insert(a.local_date.clone())
+            model_acc.insert(
+                a.model.clone(),
+                (tokens_add(ex.0, a.tokens), ex.1 + cost, ds, ex.3 || est, ex.4 || miss),
+            )
+        } else {
+            let ds: Set<str> = Set.new()
+            let _ = ds.insert(a.local_date.clone())
+            model_acc.insert(a.model.clone(), (a.tokens, cost, ds, est, miss))
+        }
+
+        // Session summary
+        let skey = "${a.agent}\n${a.session_id}"
+        if (sess_acc.remove(skey) is .Some(ex)) {
+            let mv = ex.6
+            insert_unique_str(mut mv, a.model.clone())
+            mv.sort()
+            let fts = if (a.first_ts_ms > 0 && (ex.4 == 0 || a.first_ts_ms < ex.4)) { a.first_ts_ms } else { ex.4 }
+            let lts = if (a.last_ts_ms > ex.5) { a.last_ts_ms } else { ex.5 }
+            sess_acc.insert(skey, (ex.0, ex.1, tokens_add(ex.2, a.tokens), ex.3 + cost, fts, lts, mv))
+        } else {
+            sess_acc.insert(skey, (a.agent.clone(), a.session_id.clone(), a.tokens, cost, a.first_ts_ms, a.last_ts_ms, [a.model.clone()]))
+        }
+    }
+
+    let tot_all = tokens_total(tot_tokens)
+    let cal_days = if (primary.days > 0) { primary.days } else { 1 }
+
+    // Build sorted periods
+    let periods: Vec<PeriodRow> = []
+    let p_entries = period_tokens.into_entries()
+    while ((try p_entries.pop()).ok() is .Some(pair)) {
+        let pkey = pair.0
+        let val = pair.1
+        let m_list: Vec<ModelBreakdown> = []
+        if (period_models.remove(pkey) is .Some(mmap)) {
+            let m_entries = mmap.into_entries()
+            while ((try m_entries.pop()).ok() is .Some(mp)) {
+                m_list.push(move mp.1)
+            }
+        }
+        sort_model_breakdowns(mut m_list)
+        let row_tot = tokens_total(val.1)
+        periods.push(
+            PeriodRow {
+                period: pkey,
+                label: val.0,
+                tokens: val.1,
+                total_tokens: row_tot,
+                cost: val.2,
+                cache_hit_rate: tokens_cache_hit_rate(val.1),
+                agents: val.3,
+                models: m_list,
+            },
+        )
+    }
+    periods.sort_by { a, b =>
+        if (a.period < b.period) { .Less } else if (a.period > b.period) { .Greater } else { .Equal }
+    }
+
+    // Build by_agent
+    let by_agent: Vec<AgentSummary> = []
+    let a_entries = agent_acc.into_entries()
+    while ((try a_entries.pop()).ok() is .Some(pair)) {
+        let atot = tokens_total(pair.1.0)
+        by_agent.push(
+            AgentSummary {
+                agent: pair.0,
+                active_days: pair.1.2.len(),
+                tokens: pair.1.0,
+                total_tokens: atot,
+                token_share: if (tot_all > 0) { atot.to_f64() / tot_all.to_f64() * 100.0 } else { 0.0 },
+                cache_hit_rate: tokens_cache_hit_rate(pair.1.0),
+                cost: pair.1.1,
+                cost_share: if (tot_cost > 0.0) { pair.1.1 / tot_cost * 100.0 } else { 0.0 },
+            },
+        )
+    }
+    by_agent.sort_by { a, b =>
+        if (a.cost > b.cost) { .Less } else if (a.cost < b.cost) { .Greater } else if (a.total_tokens > b.total_tokens) { .Less } else if (a.total_tokens < b.total_tokens) { .Greater } else { .Equal }
+    }
+
+    // Build by_model
+    let by_model: Vec<ModelSummary> = []
+    let m_entries = model_acc.into_entries()
+    while ((try m_entries.pop()).ok() is .Some(pair)) {
+        let mtot = tokens_total(pair.1.0)
+        by_model.push(
+            ModelSummary {
+                model: pair.0,
+                active_days: pair.1.2.len(),
+                tokens: pair.1.0,
+                total_tokens: mtot,
+                token_share: if (tot_all > 0) { mtot.to_f64() / tot_all.to_f64() * 100.0 } else { 0.0 },
+                cost: pair.1.1,
+                cost_share: if (tot_cost > 0.0) { pair.1.1 / tot_cost * 100.0 } else { 0.0 },
+                estimated_pricing: pair.1.3,
+                missing_pricing: pair.1.4,
+            },
+        )
+    }
+    by_model.sort_by { a, b =>
+        if (a.cost > b.cost) { .Less } else if (a.cost < b.cost) { .Greater } else if (a.total_tokens > b.total_tokens) { .Less } else if (a.total_tokens < b.total_tokens) { .Greater } else { .Equal }
+    }
+
+    // Build sessions
+    let sessions: Vec<SessionSummary> = []
+    let session_counts_map: Map<str, u64> = Map.new()
+    let s_entries = sess_acc.into_entries()
+    while ((try s_entries.pop()).ok() is .Some(pair)) {
+        let sv = pair.1
+        let prev_cnt = session_counts_map.lookup(sv.0) ?? 0
+        session_counts_map.insert(sv.0.clone(), prev_cnt + 1)
+        sessions.push(
+            SessionSummary {
+                session_id: sv.1,
+                agent: sv.0,
+                tokens: sv.2,
+                total_tokens: tokens_total(sv.2),
+                cost: sv.3,
+                first_ts_ms: sv.4,
+                last_ts_ms: sv.5,
+                models: sv.6,
+            },
+        )
+    }
+    sessions.sort_by { a, b =>
+        if (a.total_tokens > b.total_tokens) { .Less } else if (a.total_tokens < b.total_tokens) { .Greater } else if (a.cost > b.cost) { .Less } else if (a.cost < b.cost) { .Greater } else { .Equal }
+    }
+    if (top_n > 0 && sessions.len() > top_n) {
+        sessions.truncate(top_n)
+    }
+
+    let sc_vec: Vec<(str, u64)> = []
+    let sce = session_counts_map.into_entries()
+    while ((try sce.pop()).ok() is .Some(pair)) {
+        sc_vec.push(pair)
+    }
+    sc_vec.sort_by { a, b =>
+        if (a.0 < b.0) { .Less } else if (a.0 > b.0) { .Greater } else { .Equal }
+    }
+    meta.session_counts = sc_vec
+
+    let est_vec: Vec<str> = []
+    for m in est_set.items_view() { est_vec.push(m.clone()) }
+    est_vec.sort()
+    let miss_vec: Vec<str> = []
+    for m in miss_set.items_view() { miss_vec.push(m.clone()) }
+    miss_vec.sort()
+
+    let totals = Totals {
+        calendar_days: primary.days,
+        active_days: days_seen.len(),
+        tokens: tot_tokens,
+        total_tokens: tot_all,
+        cost: tot_cost,
+        cache_hit_rate: tokens_cache_hit_rate(tot_tokens),
+        daily_avg_tokens: tot_all.to_f64() / cal_days.to_f64(),
+        daily_avg_cost: tot_cost / cal_days.to_f64(),
+        estimated_models: est_vec,
+        unpriced_models: miss_vec,
+    }
+
+    let compares: Vec<CompareSummary> = []
+    for cw in compare_windows {
+        let ct = aggregate_totals_for_window(aggs, prices, cw.range, allowed_agents)
+        compares.push(
+            CompareSummary {
+                key: cw.label.clone(),
+                since: std.time.format_date(cw.range.since),
+                until: std.time.format_date(cw.range.until),
+                totals: ct,
+            },
+        )
+    }
+
+    Report {
+        command: command,
+        range_name: range_name.clone(),
+        since: since_s,
+        until: until_s,
+        days: primary.days,
+        periods: periods,
+        by_agent: by_agent,
+        by_model: by_model,
+        sessions: sessions,
+        totals: totals,
+        compares: compares,
+        show_by_agent: show_by_agent,
+        show_breakdown: show_breakdown,
+        meta: meta,
+    }
+}

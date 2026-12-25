@@ -1,0 +1,325 @@
+namespace bccusage
+
+@derive(Copy)
+pub struct ProtoField {
+    pub num: u64,
+    pub wire_type: u8,
+    pub varint: u64,
+    pub start: u64,
+    pub end: u64,
+}
+
+pub struct RawUsage {
+    pub model_enum: u64 = 0,
+    pub model_name: str = "",
+    pub model_enum_str: str = "",
+    pub response_id: str = "",
+    pub input: u64 = 0,
+    pub output_plus_reasoning: u64 = 0,
+    pub output: u64 = 0,
+    pub cache_creation: u64 = 0,
+    pub cache_read: u64 = 0,
+    pub reasoning: u64 = 0,
+    pub has_any: bool = false,
+}
+
+pub struct StepMetaInfo {
+    pub response_id: str = "",
+    pub ts_ms: i64 = 0,
+    pub usage: RawUsage = RawUsage {},
+}
+
+pub struct TrajMetaInfo {
+    pub session_id: str = "",
+    pub project_path: str = "",
+    pub created_ts_ms: i64 = 0,
+}
+
+priv fn read_varint(buf: [u8], pos: u64, limit: u64) -> Option<(u64, u64)> {
+    let i: u64 = pos
+    let result: u64 = 0
+    let shift: u64 = 0
+    while (i < limit && shift < 64) {
+        let b: u64 = buf[i].to_u64()
+        i += 1
+        result = result | ((b & 0x7fu64) << shift)
+        if ((b & 0x80u64) == 0) {
+            return .Some((result, i))
+        }
+        shift += 7
+    }
+    .None
+}
+
+pub fn decode_proto_fields(buf: [u8], start: u64, end: u64) -> Vec<ProtoField> {
+    let out: Vec<ProtoField> = []
+    let i: u64 = start
+    while (i < end) {
+        let .Some((key, after_key)) = read_varint(buf, i, end) else { break }
+        let fnum = key >> 3
+        let wtype = (key & 7u64).to_u8()
+        if (fnum == 0) { break }
+        i = after_key
+        if (wtype == 0) {
+            let .Some((val, next_i)) = read_varint(buf, i, end) else { break }
+            out.push(ProtoField { num: fnum, wire_type: 0, varint: val, start: i, end: next_i })
+            i = next_i
+        } else if (wtype == 1) {
+            if (i + 8 > end) { break }
+            out.push(ProtoField { num: fnum, wire_type: 1, varint: 0, start: i, end: i + 8 })
+            i += 8
+        } else if (wtype == 2) {
+            let .Some((len, body_start)) = read_varint(buf, i, end) else { break }
+            if (body_start + len > end) { break }
+            let body_end = body_start + len
+            out.push(ProtoField { num: fnum, wire_type: 2, varint: len, start: body_start, end: body_end })
+            i = body_end
+        } else if (wtype == 5) {
+            if (i + 4 > end) { break }
+            out.push(ProtoField { num: fnum, wire_type: 5, varint: 0, start: i, end: i + 4 })
+            i += 4
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn slice_to_str(buf: [u8], start: u64, end: u64) -> str {
+    if (start >= end || end > buf.len()) {
+        return ""
+    }
+    std.text.from_utf8_slice(buf[start..end]) catch { _ => "" }
+}
+
+priv fn decode_proto_timestamp_ms(buf: [u8], start: u64, end: u64) -> i64 {
+    let fields = decode_proto_fields(buf, start, end)
+    let secs: i64 = 0
+    let nanos: i64 = 0
+    for f in fields {
+        if (f.wire_type == 0) {
+            if (f.num == 1) {
+                secs = f.varint.to_i64()
+            } else if (f.num == 2) {
+                nanos = f.varint.to_i64()
+            }
+        }
+    }
+    if (secs <= 0) {
+        return 0
+    }
+    secs * 1000 + (nanos / 1_000_000)
+}
+
+pub fn decode_model_usage(buf: [u8], start: u64, end: u64) -> RawUsage {
+    let u = RawUsage {}
+    let fields = decode_proto_fields(buf, start, end)
+    for f in fields {
+        if (f.wire_type == 0) {
+            if (f.num == 1) {
+                u.model_enum = f.varint
+            } else if (f.num == 2) {
+                u.input = f.varint
+                u.has_any = true
+            } else if (f.num == 3) {
+                u.output_plus_reasoning = f.varint
+                u.has_any = true
+            } else if (f.num == 4) {
+                u.cache_creation = f.varint
+                u.has_any = true
+            } else if (f.num == 5) {
+                u.cache_read = f.varint
+                u.has_any = true
+            } else if (f.num == 9) {
+                u.reasoning = f.varint
+                u.has_any = true
+            } else if (f.num == 10) {
+                u.output = f.varint
+                u.has_any = true
+            }
+        } else if (f.wire_type == 2 && f.num == 7) {
+            u.response_id = slice_to_str(buf, f.start, f.end)
+        }
+    }
+    if (u.output == 0 && u.output_plus_reasoning > u.reasoning) {
+        u.output = u.output_plus_reasoning - u.reasoning
+    }
+    u
+}
+
+pub fn model_from_enum(model_enum: u64, enum_str: str) -> str {
+    if (model_enum == 1532 || model_enum == 1533 || model_enum == 1535) {
+        return "gemini-4-neon"
+    }
+    if (model_enum == 1556 || model_enum == 1557 || model_enum == 1559) {
+        return "gemini-4-helium"
+    }
+    if (model_enum == 1427) {
+        return "gemini-4-carbon"
+    }
+    if (model_enum == 1530) {
+        return "gemini-4-hydrogen-tiered-high"
+    }
+    if (model_enum == 1525 || model_enum == 1528) {
+        return "gemini-4-hydrogen"
+    }
+    if (model_enum == 1669) {
+        return "gemini-flash-worker-agy"
+    }
+    if (model_enum == 1562) {
+        return "gemini-helium-tiered-xhigh"
+    }
+    if (model_enum == 1402) {
+        return "claude-opus-5-5"
+    }
+    if (!enum_str.is_empty()) {
+        return lower_ascii(enum_str)
+    }
+    if (model_enum > 0) {
+        return "antigravity-model-${model_enum}"
+    }
+    "unknown"
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 65 && c <= 90) {
+            b.push_byte(c + 32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() catch { _ => s.clone() }
+}
+
+pub fn decode_gen_metadata(buf: [u8]) -> Option<RawUsage> {
+    let top = decode_proto_fields(buf, 0, buf.len())
+    let result = RawUsage {}
+    let found_f1 = false
+    for f in top {
+        if (f.num != 1 || f.wire_type != 2) { continue }
+        found_f1 = true
+        let inner = decode_proto_fields(buf, f.start, f.end)
+        let f3_enum: u64 = 0
+        for g in inner {
+            if (g.num == 3 && g.wire_type == 0) {
+                f3_enum = g.varint
+            } else if (g.num == 4 && g.wire_type == 2) {
+                let mu = decode_model_usage(buf, g.start, g.end)
+                result.model_enum = mu.model_enum
+                result.response_id = mu.response_id
+                result.input = mu.input
+                result.output_plus_reasoning = mu.output_plus_reasoning
+                result.output = mu.output
+                result.cache_creation = mu.cache_creation
+                result.cache_read = mu.cache_read
+                result.reasoning = mu.reasoning
+                result.has_any = mu.has_any
+            } else if (g.num == 19 && g.wire_type == 2) {
+                result.model_name = slice_to_str(buf, g.start, g.end)
+            } else if (g.num == 20 && g.wire_type == 2) {
+                let kvs = decode_proto_fields(buf, g.start, g.end)
+                let k = ""
+                let v = ""
+                for kv in kvs {
+                    if (kv.wire_type == 2 && kv.num == 1) {
+                        k = slice_to_str(buf, kv.start, kv.end)
+                    } else if (kv.wire_type == 2 && kv.num == 2) {
+                        v = slice_to_str(buf, kv.start, kv.end)
+                    }
+                }
+                if (k == "model_enum" && !v.is_empty()) {
+                    result.model_enum_str = v
+                }
+            }
+        }
+        if (result.model_enum == 0) {
+            result.model_enum = f3_enum
+        }
+    }
+    if (!found_f1 || !result.has_any) {
+        return .None
+    }
+    if (result.model_name.is_empty()) {
+        if (result.model_enum == 1537 && result.model_enum_str == "MODEL_PLACEHOLDER_M537") {
+            result.model_name = "model_placeholder_m537"
+        } else {
+            result.model_name = model_from_enum(result.model_enum, result.model_enum_str)
+        }
+    } else if (result.model_name == "claude-opus-5-5-high") {
+        result.model_name = "claude-opus-5-5"
+    }
+    .Some(result)
+}
+
+pub fn decode_step_metadata(buf: [u8]) -> StepMetaInfo {
+    let info = StepMetaInfo {}
+    let ts1: i64 = 0
+    let ts6: i64 = 0
+    let ts7: i64 = 0
+    let ts8: i64 = 0
+    let ts32: i64 = 0
+    let fields = decode_proto_fields(buf, 0, buf.len())
+    for f in fields {
+        if (f.wire_type == 2) {
+            if (f.num == 1) {
+                ts1 = decode_proto_timestamp_ms(buf, f.start, f.end)
+            } else if (f.num == 6) {
+                ts6 = decode_proto_timestamp_ms(buf, f.start, f.end)
+            } else if (f.num == 7) {
+                ts7 = decode_proto_timestamp_ms(buf, f.start, f.end)
+            } else if (f.num == 8) {
+                ts8 = decode_proto_timestamp_ms(buf, f.start, f.end)
+            } else if (f.num == 32) {
+                ts32 = decode_proto_timestamp_ms(buf, f.start, f.end)
+            } else if (f.num == 9) {
+                info.usage = decode_model_usage(buf, f.start, f.end)
+            } else if (f.num == 35) {
+                info.response_id = slice_to_str(buf, f.start, f.end)
+            }
+        }
+    }
+    // 优先使用完成时间戳，与 ccusage 口径一致
+    if (ts7 > 0) {
+        info.ts_ms = ts7
+    } else if (ts8 > 0) {
+        info.ts_ms = ts8
+    } else if (ts32 > 0) {
+        info.ts_ms = ts32
+    } else if (ts6 > 0) {
+        info.ts_ms = ts6
+    } else {
+        info.ts_ms = ts1
+    }
+    info
+}
+
+pub fn decode_traj_metadata(buf: [u8]) -> TrajMetaInfo {
+    let info = TrajMetaInfo {}
+    let fields = decode_proto_fields(buf, 0, buf.len())
+    for f in fields {
+        if (f.wire_type == 2) {
+            if (f.num == 2) {
+                info.created_ts_ms = decode_proto_timestamp_ms(buf, f.start, f.end)
+            } else if (f.num == 6) {
+                info.session_id = slice_to_str(buf, f.start, f.end)
+            } else if (f.num == 7) {
+                info.project_path = slice_to_str(buf, f.start, f.end)
+            }
+        }
+    }
+    info
+}
+
+pub fn raw_usage_to_tokens(u: RawUsage) -> TokenCounts {
+    TokenCounts {
+        input: u.input,
+        output: u.output,
+        cache_creation: u.cache_creation,
+        cache_creation_1h: 0,
+        cache_read: u.cache_read,
+        reasoning: u.reasoning,
+    }
+}

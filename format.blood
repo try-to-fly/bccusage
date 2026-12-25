@@ -1,0 +1,541 @@
+namespace bccusage
+
+priv fn fmt_fixed(val: f64, decimals: u64) -> str {
+    let neg = val < 0.0
+    let abs_v = if (neg) { -val } else { val }
+    let scale: u64 = 1
+    for _ in 0..decimals {
+        scale *= 10
+    }
+    let scaled = (abs_v * scale.to_f64() + 0.5).to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let b = std.bytes.Bytes.new()
+    if (neg && scaled > 0) {
+        b.push_str("-")
+    }
+    b.push_u64(whole)
+    if (decimals > 0) {
+        b.push_str(".")
+        let frac_s = "${frac}"
+        let pad: u64 = if (frac_s.len() < decimals) { decimals - frac_s.len() } else { 0 }
+        for _ in 0..pad {
+            b.push_str("0")
+        }
+        b.push_str(frac_s)
+    }
+    b.to_str() catch { _ => "0" }
+}
+
+priv fn fmt_u64_commas(n: u64) -> str {
+    let raw = "${n}"
+    if (raw.len() <= 3) {
+        return raw
+    }
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 4)
+    let first = raw.len() % 3
+    if (first == 0) { first = 3 }
+    b.push_str(raw[0..first])
+    let pos = first
+    while (pos < raw.len()) {
+        b.push_str(",")
+        b.push_str(raw[pos..(pos + 3)])
+        pos += 3
+    }
+    b.to_str() catch { _ => raw }
+}
+
+priv fn fmt_usd(val: f64) -> str {
+    let s = "$"
+    s.push(fmt_fixed(val, 2))
+    s
+}
+
+priv fn fmt_tokens_short(n: u64) -> str {
+    if (n >= 100_000_000) {
+        return "${fmt_fixed(n.to_f64() / 100_000_000.0, 2)} 亿"
+    }
+    if (n >= 1_000_000) {
+        return "${fmt_fixed(n.to_f64() / 1_000_000.0, 2)}M"
+    }
+    if (n >= 1_000) {
+        return "${fmt_fixed(n.to_f64() / 1_000.0, 1)}K"
+    }
+    "${n}"
+}
+
+priv fn fmt_pct_delta(cur: f64, prev: f64) -> str {
+    if (prev <= 0.0) {
+        return "—"
+    }
+    let pct = (cur / prev - 1.0) * 100.0
+    if (pct >= 0.0) {
+        return "+${fmt_fixed(pct, 1)}%"
+    }
+    "${fmt_fixed(pct, 1)}%"
+}
+
+priv fn join_strs(items: [str], sep: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        if (i > 0) {
+            b.push_str(sep)
+        }
+        b.push_str(items[i])
+    }
+    b.to_str() catch { _ => "" }
+}
+
+priv fn meta_footer(meta: ReportMeta) -> str {
+    let ag_s = meta.ag_stats
+    let cl_s = meta.claude_stats
+    let cache_label = if (meta.cache_enabled) { "缓存命中 ${ag_s.cache_hits + cl_s.cache_hits}/${ag_s.selected_files + cl_s.selected_files}" } else { "禁用缓存" }
+    let ag_note = if (ag_s.total_files > 0) {
+        let mode = if (meta.pruned) { "已剪枝" } else { "全量" }
+        " | AG DB ${ag_s.selected_files}/${ag_s.total_files}（${mode}）"
+    } else {
+        ""
+    }
+    "耗时 ${meta.elapsed_ms}ms（antigravity ${meta.ag_ms}ms, claude ${meta.claude_ms}ms） | ${cache_label}${ag_note} | 定价 ${meta.pricing_source}"
+}
+
+priv fn cmd_title(cmd: Command) -> str {
+    match (cmd) {
+        .Daily => "每日使用明细",
+        .Weekly => "每周使用明细（周一起算）",
+        .Monthly => "每月使用明细",
+        .Session => "高消耗会话明细",
+    }
+}
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions {}
+    std.json.push_str_with(mut b, s, opts)
+}
+
+priv fn push_json_str_vec(mut b: std.bytes.Bytes, items: [str]) {
+    b.push_str("[")
+    for i in 0..items.len() {
+        if (i > 0) { b.push_str(",") }
+        push_json_str(mut b, items[i])
+    }
+    b.push_str("]")
+}
+
+priv fn push_json_tokens(mut b: std.bytes.Bytes, t: TokenCounts) {
+    b.push_str("\"inputTokens\":")
+    b.push_u64(t.input)
+    b.push_str(",\"outputTokens\":")
+    b.push_u64(t.output)
+    b.push_str(",\"cacheCreationTokens\":")
+    b.push_u64(t.cache_creation)
+    b.push_str(",\"cacheCreation1hTokens\":")
+    b.push_u64(t.cache_creation_1h)
+    b.push_str(",\"cacheReadTokens\":")
+    b.push_u64(t.cache_read)
+    b.push_str(",\"reasoningTokens\":")
+    b.push_u64(t.reasoning)
+}
+
+priv fn push_json_totals(mut b: std.bytes.Bytes, tot: Totals) {
+    b.push_str("{")
+    push_json_tokens(mut b, tot.tokens)
+    b.push_str(",\"calendarDays\":")
+    b.push_u64(tot.calendar_days)
+    b.push_str(",\"activeDays\":")
+    b.push_u64(tot.active_days)
+    b.push_str(",\"totalTokens\":")
+    b.push_u64(tot.total_tokens)
+    b.push_str(",\"totalCost\":")
+    b.push_str(fmt_fixed(tot.cost, 6))
+    b.push_str(",\"cacheHitRate\":")
+    b.push_str(fmt_fixed(tot.cache_hit_rate, 2))
+    b.push_str(",\"dailyAvgTokens\":")
+    b.push_str(fmt_fixed(tot.daily_avg_tokens, 2))
+    b.push_str(",\"dailyAvgCost\":")
+    b.push_str(fmt_fixed(tot.daily_avg_cost, 6))
+    b.push_str(",\"estimatedModels\":")
+    push_json_str_vec(mut b, tot.estimated_models.view_of())
+    b.push_str(",\"unpricedModels\":")
+    push_json_str_vec(mut b, tot.unpriced_models.view_of())
+    b.push_str("}")
+}
+
+pub fn render_json(r: Report, zone_offset_s: i64) -> str {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    b.push_str("{\"range\":{\"name\":")
+    push_json_str(mut b, r.range_name)
+    b.push_str(",\"since\":")
+    push_json_str(mut b, r.since)
+    b.push_str(",\"until\":")
+    push_json_str(mut b, r.until)
+    b.push_str(",\"days\":")
+    b.push_u64(r.days)
+    b.push_str("}")
+
+    let list_key = match (r.command) {
+        .Daily => "daily",
+        .Weekly => "weekly",
+        .Monthly => "monthly",
+        .Session => "sessions",
+    }
+    b.push_str(",\"")
+    b.push_str(list_key)
+    b.push_str("\":[")
+    if (r.command is .Session) {
+        for i in 0..r.sessions.len() {
+            if (i > 0) { b.push_str(",") }
+            let s = r.sessions[i]
+            b.push_str("{\"sessionId\":")
+            push_json_str(mut b, s.session_id)
+            b.push_str(",\"agent\":")
+            push_json_str(mut b, s.agent)
+            b.push_str(",")
+            push_json_tokens(mut b, s.tokens)
+            b.push_str(",\"totalTokens\":")
+            b.push_u64(s.total_tokens)
+            b.push_str(",\"totalCost\":")
+            b.push_str(fmt_fixed(s.cost, 6))
+            b.push_str(",\"lastActivity\":")
+            push_json_str(mut b, format_local_short(s.last_ts_ms, zone_offset_s))
+            b.push_str(",\"modelsUsed\":")
+            push_json_str_vec(mut b, s.models.view_of())
+            b.push_str("}")
+        }
+    } else {
+        for i in 0..r.periods.len() {
+            if (i > 0) { b.push_str(",") }
+            let p = r.periods[i]
+            b.push_str("{\"period\":")
+            push_json_str(mut b, p.period)
+            b.push_str(",\"label\":")
+            push_json_str(mut b, p.label)
+            b.push_str(",")
+            push_json_tokens(mut b, p.tokens)
+            b.push_str(",\"totalTokens\":")
+            b.push_u64(p.total_tokens)
+            b.push_str(",\"totalCost\":")
+            b.push_str(fmt_fixed(p.cost, 6))
+            b.push_str(",\"cacheHitRate\":")
+            b.push_str(fmt_fixed(p.cache_hit_rate, 2))
+            b.push_str(",\"agents\":")
+            push_json_str_vec(mut b, p.agents.view_of())
+            b.push_str(",\"modelBreakdowns\":[")
+            for j in 0..p.models.len() {
+                if (j > 0) { b.push_str(",") }
+                let m = p.models[j]
+                b.push_str("{\"modelName\":")
+                push_json_str(mut b, m.model)
+                b.push_str(",")
+                push_json_tokens(mut b, m.tokens)
+                b.push_str(",\"cost\":")
+                b.push_str(fmt_fixed(m.cost, 6))
+                b.push_str(",\"estimatedPricing\":")
+                b.push_str(if (m.estimated_pricing) { "true" } else { "false" })
+                b.push_str(",\"missingPricing\":")
+                b.push_str(if (m.missing_pricing) { "true" } else { "false" })
+                b.push_str("}")
+            }
+            b.push_str("]}")
+        }
+    }
+    b.push_str("]")
+
+    b.push_str(",\"byAgent\":[")
+    for i in 0..r.by_agent.len() {
+        if (i > 0) { b.push_str(",") }
+        let a = r.by_agent[i]
+        b.push_str("{\"agent\":")
+        push_json_str(mut b, a.agent)
+        b.push_str(",\"activeDays\":")
+        b.push_u64(a.active_days)
+        b.push_str(",")
+        push_json_tokens(mut b, a.tokens)
+        b.push_str(",\"totalTokens\":")
+        b.push_u64(a.total_tokens)
+        b.push_str(",\"tokenShare\":")
+        b.push_str(fmt_fixed(a.token_share, 2))
+        b.push_str(",\"cacheHitRate\":")
+        b.push_str(fmt_fixed(a.cache_hit_rate, 2))
+        b.push_str(",\"totalCost\":")
+        b.push_str(fmt_fixed(a.cost, 6))
+        b.push_str(",\"costShare\":")
+        b.push_str(fmt_fixed(a.cost_share, 2))
+        b.push_str("}")
+    }
+    b.push_str("]")
+
+    b.push_str(",\"byModel\":[")
+    for i in 0..r.by_model.len() {
+        if (i > 0) { b.push_str(",") }
+        let m = r.by_model[i]
+        b.push_str("{\"modelName\":")
+        push_json_str(mut b, m.model)
+        b.push_str(",\"activeDays\":")
+        b.push_u64(m.active_days)
+        b.push_str(",")
+        push_json_tokens(mut b, m.tokens)
+        b.push_str(",\"totalTokens\":")
+        b.push_u64(m.total_tokens)
+        b.push_str(",\"tokenShare\":")
+        b.push_str(fmt_fixed(m.token_share, 2))
+        b.push_str(",\"cost\":")
+        b.push_str(fmt_fixed(m.cost, 6))
+        b.push_str(",\"costShare\":")
+        b.push_str(fmt_fixed(m.cost_share, 2))
+        b.push_str(",\"estimatedPricing\":")
+        b.push_str(if (m.estimated_pricing) { "true" } else { "false" })
+        b.push_str(",\"missingPricing\":")
+        b.push_str(if (m.missing_pricing) { "true" } else { "false" })
+        b.push_str("}")
+    }
+    b.push_str("]")
+
+    b.push_str(",\"totals\":")
+    push_json_totals(mut b, r.totals)
+
+    b.push_str(",\"compare\":{")
+    for i in 0..r.compares.len() {
+        if (i > 0) { b.push_str(",") }
+        let cw = r.compares[i]
+        push_json_str(mut b, cw.key)
+        b.push_str(":{\"since\":")
+        push_json_str(mut b, cw.since)
+        b.push_str(",\"until\":")
+        push_json_str(mut b, cw.until)
+        b.push_str(",\"totals\":")
+        push_json_totals(mut b, cw.totals)
+        b.push_str("}")
+    }
+    b.push_str("}")
+
+    b.push_str(",\"meta\":{\"elapsedMs\":")
+    b.push_u64(r.meta.elapsed_ms)
+    b.push_str(",\"antigravityMs\":")
+    b.push_u64(r.meta.ag_ms)
+    b.push_str(",\"claudeMs\":")
+    b.push_u64(r.meta.claude_ms)
+    b.push_str(",\"cacheEnabled\":")
+    b.push_str(if (r.meta.cache_enabled) { "true" } else { "false" })
+    b.push_str(",\"pruned\":")
+    b.push_str(if (r.meta.pruned) { "true" } else { "false" })
+    b.push_str(",\"pricingSource\":")
+    push_json_str(mut b, r.meta.pricing_source)
+    b.push_str(",\"antigravityFiles\":{\"total\":")
+    b.push_u64(r.meta.ag_stats.total_files)
+    b.push_str(",\"selected\":")
+    b.push_u64(r.meta.ag_stats.selected_files)
+    b.push_str(",\"pruned\":")
+    b.push_u64(r.meta.ag_stats.pruned_files)
+    b.push_str(",\"cacheHits\":")
+    b.push_u64(r.meta.ag_stats.cache_hits)
+    b.push_str(",\"cacheMisses\":")
+    b.push_u64(r.meta.ag_stats.cache_misses)
+    b.push_str("},\"claudeFiles\":{\"total\":")
+    b.push_u64(r.meta.claude_stats.total_files)
+    b.push_str(",\"selected\":")
+    b.push_u64(r.meta.claude_stats.selected_files)
+    b.push_str(",\"pruned\":")
+    b.push_u64(r.meta.claude_stats.pruned_files)
+    b.push_str(",\"cacheHits\":")
+    b.push_u64(r.meta.claude_stats.cache_hits)
+    b.push_str(",\"cacheMisses\":")
+    b.push_u64(r.meta.claude_stats.cache_misses)
+    b.push_str("},\"warnings\":")
+    push_json_str_vec(mut b, r.meta.warnings.view_of())
+    b.push_str("}}\n")
+
+    b.to_str() catch { _ => "{}\n" }
+}
+
+pub fn render_markdown(r: Report, zone_offset_s: i64) -> str {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    let tot = r.totals
+    b.push_str("## Token 用量报告（${r.since} 至 ${r.until}，${r.days} 天）\n\n")
+
+    // 总览
+    b.push_str("| 指标 | 本期统计 |")
+    for cw in r.compares {
+        let lbl = if (cw.key == "prevSame") { "对比上期同期（${cw.since}~${cw.until}）" } else { "对比上期全周期（${cw.since}~${cw.until}）" }
+        b.push_str(" ${lbl} |")
+    }
+    b.push_str("\n| :--- | :---: |")
+    for _ in r.compares { b.push_str(" :---: |") }
+    b.push_str("\n")
+
+    b.push_str("| **总 Token** | **${fmt_u64_commas(tot.total_tokens)}**（${fmt_tokens_short(tot.total_tokens)}） |")
+    for cw in r.compares {
+        if (cw.key == "prevFull" && cw.totals.total_tokens > 0) {
+            let pct = fmt_fixed(tot.total_tokens.to_f64() / cw.totals.total_tokens.to_f64() * 100.0, 1)
+            b.push_str(" ${fmt_tokens_short(cw.totals.total_tokens)}（达 ${pct}%） |")
+        } else {
+            b.push_str(" ${fmt_tokens_short(cw.totals.total_tokens)}（${fmt_pct_delta(tot.total_tokens.to_f64(), cw.totals.total_tokens.to_f64())}） |")
+        }
+    }
+    b.push_str("\n")
+
+    b.push_str("| **日均 Token** | ${fmt_tokens_short(tot.daily_avg_tokens.to_u64())} / 天 |")
+    for cw in r.compares {
+        b.push_str(" ${fmt_tokens_short(cw.totals.daily_avg_tokens.to_u64())}（${fmt_pct_delta(tot.daily_avg_tokens, cw.totals.daily_avg_tokens)}） |")
+    }
+    b.push_str("\n")
+
+    b.push_str("| **已计价费用** | **${fmt_usd(tot.cost)}** |")
+    for cw in r.compares {
+        if (cw.key == "prevFull" && cw.totals.cost > 0.0) {
+            let pct = fmt_fixed(tot.cost / cw.totals.cost * 100.0, 1)
+            b.push_str(" ${fmt_usd(cw.totals.cost)}（达 ${pct}%） |")
+        } else {
+            b.push_str(" ${fmt_usd(cw.totals.cost)}（${fmt_pct_delta(tot.cost, cw.totals.cost)}） |")
+        }
+    }
+    b.push_str("\n")
+
+    b.push_str("| **日均费用** | ${fmt_usd(tot.daily_avg_cost)} / 天 |")
+    for cw in r.compares {
+        b.push_str(" ${fmt_usd(cw.totals.daily_avg_cost)}（${fmt_pct_delta(tot.daily_avg_cost, cw.totals.daily_avg_cost)}） |")
+    }
+    b.push_str("\n")
+
+    b.push_str("| **缓存命中率** | ${fmt_fixed(tot.cache_hit_rate, 2)}% |")
+    for _ in r.compares { b.push_str(" — |") }
+    b.push_str("\n")
+
+    if (!r.meta.session_counts.is_empty()) {
+        let sum_s: u64 = 0
+        let parts: Vec<str> = []
+        for pair in r.meta.session_counts {
+            sum_s += pair.1
+            parts.push("${pair.0} ${pair.1}")
+        }
+        b.push_str("| **活跃会话数** | ${sum_s} 个（${join_strs(parts.view_of(), " / ")}） |")
+        for _ in r.compares { b.push_str(" — |") }
+        b.push_str("\n")
+    }
+
+    if (tot.total_tokens > 0) {
+        let denom = tot.total_tokens.to_f64()
+        b.push_str("\nToken 构成：")
+        b.push_str("Cache Read ${fmt_tokens_short(tot.tokens.cache_read)}（${fmt_fixed(tot.tokens.cache_read.to_f64() / denom * 100.0, 2)}%），")
+        b.push_str("Input ${fmt_tokens_short(tot.tokens.input)}（${fmt_fixed(tot.tokens.input.to_f64() / denom * 100.0, 2)}%），")
+        b.push_str("Cache Create ${fmt_tokens_short(tot.tokens.cache_creation)}（${fmt_fixed(tot.tokens.cache_creation.to_f64() / denom * 100.0, 2)}%），")
+        b.push_str("Output ${fmt_tokens_short(tot.tokens.output)}（${fmt_fixed(tot.tokens.output.to_f64() / denom * 100.0, 2)}%），")
+        b.push_str("Reasoning ${fmt_tokens_short(tot.tokens.reasoning)}（${fmt_fixed(tot.tokens.reasoning.to_f64() / denom * 100.0, 2)}%）。\n")
+    }
+
+    b.push_str("\n### ${cmd_title(r.command)}\n\n")
+    if (r.command is .Session) {
+        if (r.sessions.is_empty()) {
+            b.push_str("该时间范围内未检测到会话记录。\n")
+        } else {
+            b.push_str("| 排名 | 会话 ID | Agent | 总 Token | 费用 | 最近活跃 | 模型 |\n")
+            b.push_str("| :---: | :--- | :--- | :---: | :---: | :---: | :--- |\n")
+            for i in 0..r.sessions.len() {
+                let s = r.sessions[i]
+                let sid = if (s.session_id.len() > 8) { s.session_id[0..8].clone() } else { s.session_id.clone() }
+                b.push_str("| ${i + 1} | `${sid}` | ${s.agent} | ${fmt_tokens_short(s.total_tokens)} | ${fmt_usd(s.cost)} | ${format_local_short(s.last_ts_ms, zone_offset_s)} | ${join_strs(s.models.view_of(), ", ")} |\n")
+            }
+        }
+    } else if (r.periods.is_empty()) {
+        b.push_str("该时间范围内未检测到 Token 使用记录。\n")
+    } else {
+        b.push_str("| 周期 | 标签 | 总 Token | Input | Output | Cache Create | Cache Read | 缓存命中率 | 费用 | Agent |\n")
+        b.push_str("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |\n")
+        for p in r.periods {
+            b.push_str("| ${p.period} | ${p.label} | ${fmt_tokens_short(p.total_tokens)} | ${fmt_tokens_short(p.tokens.input)} | ${fmt_tokens_short(p.tokens.output)} | ${fmt_tokens_short(p.tokens.cache_creation)} | ${fmt_tokens_short(p.tokens.cache_read)} | ${fmt_fixed(p.cache_hit_rate, 2)}% | ${fmt_usd(p.cost)} | ${join_strs(p.agents.view_of(), ", ")} |\n")
+        }
+        b.push_str("| **合计** | **${tot.active_days} 天** | **${fmt_tokens_short(tot.total_tokens)}** | ${fmt_tokens_short(tot.tokens.input)} | ${fmt_tokens_short(tot.tokens.output)} | ${fmt_tokens_short(tot.tokens.cache_creation)} | ${fmt_tokens_short(tot.tokens.cache_read)} | **${fmt_fixed(tot.cache_hit_rate, 2)}%** | **${fmt_usd(tot.cost)}** | — |\n")
+    }
+
+    if (r.show_by_agent && !r.by_agent.is_empty()) {
+        b.push_str("\n### 按 Agent 分布\n\n")
+        b.push_str("| Agent | 活跃天数 | 总 Token | Token 占比 | 缓存命中率 | 费用 | 费用占比 |\n")
+        b.push_str("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |\n")
+        for a in r.by_agent {
+            b.push_str("| ${a.agent} | ${a.active_days} | ${fmt_tokens_short(a.total_tokens)} | ${fmt_fixed(a.token_share, 2)}% | ${fmt_fixed(a.cache_hit_rate, 2)}% | ${fmt_usd(a.cost)} | ${fmt_fixed(a.cost_share, 2)}% |\n")
+        }
+    }
+
+    if (r.show_breakdown && !r.by_model.is_empty()) {
+        b.push_str("\n### 按模型分布\n\n")
+        b.push_str("| 模型 | 活跃天数 | Token 小计 | Token 占比 | 费用 | 费用占比 | 计价状态 |\n")
+        b.push_str("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |\n")
+        let unpriced_tok: u64 = 0
+        let unpriced_names: Vec<str> = []
+        for m in r.by_model {
+            if (m.missing_pricing) {
+                unpriced_tok += m.total_tokens
+                unpriced_names.push("`${m.model}`（${fmt_tokens_short(m.total_tokens)}）")
+                continue
+            }
+            let st = if (m.estimated_pricing) { "估算价" } else { "正常" }
+            b.push_str("| `${m.model}` | ${m.active_days} | ${fmt_tokens_short(m.total_tokens)} | ${fmt_fixed(m.token_share, 2)}% | ${fmt_usd(m.cost)} | ${fmt_fixed(m.cost_share, 2)}% | ${st} |\n")
+        }
+        if (unpriced_tok > 0) {
+            let share = if (tot.total_tokens > 0) { unpriced_tok.to_f64() / tot.total_tokens.to_f64() * 100.0 } else { 0.0 }
+            b.push_str("| 未计价模型（${unpriced_names.len()} 个合计） | — | ${fmt_tokens_short(unpriced_tok)} | ${fmt_fixed(share, 2)}% | $0.00 | 0.00% | 缺定价 |\n")
+            b.push_str("\n未计价模型：${join_strs(unpriced_names.view_of(), "，")}。\n")
+        }
+    }
+
+    if (!r.meta.warnings.is_empty()) {
+        b.push_str("\n警告：${join_strs(r.meta.warnings.view_of(), "；")}\n")
+    }
+    b.push_str("\n> ${meta_footer(r.meta)}\n")
+    b.to_str() catch { _ => "" }
+}
+
+pub fn render_table(r: Report, zone_offset_s: i64, use_color: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    let c_bold = if (use_color) { "\u{1b}[1m" } else { "" }
+    let c_cyan = if (use_color) { "\u{1b}[36m" } else { "" }
+    let c_green = if (use_color) { "\u{1b}[32m" } else { "" }
+    let c_dim = if (use_color) { "\u{1b}[2m" } else { "" }
+    let c_reset = if (use_color) { "\u{1b}[0m" } else { "" }
+
+    let tot = r.totals
+    b.push_str("${c_bold}${c_cyan}bccusage 用量报告（${r.since} ~ ${r.until}，${r.days} 天）${c_reset}\n")
+    b.push_str("总计 ${c_bold}${fmt_u64_commas(tot.total_tokens)}${c_reset}（${fmt_tokens_short(tot.total_tokens)}） | 费用 ${c_green}${c_bold}${fmt_usd(tot.cost)}${c_reset} | 缓存命中 ${fmt_fixed(tot.cache_hit_rate, 2)}%\n")
+
+    for cw in r.compares {
+        let lbl = if (cw.key == "prevSame") { "对比上期同期" } else { "对比上期全周期" }
+        b.push_str("${c_dim}${lbl}（${cw.since}~${cw.until}）: Token ${fmt_pct_delta(tot.total_tokens.to_f64(), cw.totals.total_tokens.to_f64())}, 费用 ${fmt_pct_delta(tot.cost, cw.totals.cost)}${c_reset}\n")
+    }
+    b.push_str("\n")
+
+    if (r.command is .Session) {
+        b.push_str("${c_bold}排名  会话ID    Agent        总Token        费用      最近活跃       模型${c_reset}\n")
+        for i in 0..r.sessions.len() {
+            let s = r.sessions[i]
+            let sid = if (s.session_id.len() > 8) { s.session_id[0..8].clone() } else { s.session_id.clone() }
+            b.push_str("${i + 1}     ${sid}  ${s.agent}  ${fmt_tokens_short(s.total_tokens)}  ${fmt_usd(s.cost)}  ${format_local_short(s.last_ts_ms, zone_offset_s)}  ${join_strs(s.models.view_of(), ",")}\n")
+        }
+    } else {
+        b.push_str("${c_bold}周期        标签   总Token      Input      Output     CacheRead    命中率    费用      Agent${c_reset}\n")
+        for p in r.periods {
+            b.push_str("${p.period}  ${p.label}  ${fmt_tokens_short(p.total_tokens)}  ${fmt_tokens_short(p.tokens.input)}  ${fmt_tokens_short(p.tokens.output)}  ${fmt_tokens_short(p.tokens.cache_read)}  ${fmt_fixed(p.cache_hit_rate, 2)}%  ${fmt_usd(p.cost)}  ${join_strs(p.agents.view_of(), ",")}\n")
+        }
+        b.push_str("${c_green}${c_bold}合计        ${tot.active_days}天   ${fmt_tokens_short(tot.total_tokens)}  ${fmt_tokens_short(tot.tokens.input)}  ${fmt_tokens_short(tot.tokens.output)}  ${fmt_tokens_short(tot.tokens.cache_read)}  ${fmt_fixed(tot.cache_hit_rate, 2)}%  ${fmt_usd(tot.cost)}${c_reset}\n")
+    }
+
+    if (r.show_by_agent && !r.by_agent.is_empty()) {
+        b.push_str("\n${c_bold}按 Agent 分布${c_reset}\n")
+        for a in r.by_agent {
+            b.push_str("  ${a.agent}: ${fmt_tokens_short(a.total_tokens)} (${fmt_fixed(a.token_share, 2)}%) | ${fmt_usd(a.cost)} (${fmt_fixed(a.cost_share, 2)}%) | ${a.active_days} 天\n")
+        }
+    }
+
+    if (r.show_breakdown && !r.by_model.is_empty()) {
+        b.push_str("\n${c_bold}按模型分布${c_reset}\n")
+        for m in r.by_model {
+            let tag = if (m.missing_pricing) { " [缺定价]" } else if (m.estimated_pricing) { " [估算价]" } else { "" }
+            b.push_str("  ${m.model}: ${fmt_tokens_short(m.total_tokens)} (${fmt_fixed(m.token_share, 2)}%) | ${fmt_usd(m.cost)} (${fmt_fixed(m.cost_share, 2)}%)${tag}\n")
+        }
+    }
+
+    if (!r.meta.warnings.is_empty()) {
+        b.push_str("\n警告: ${join_strs(r.meta.warnings.view_of(), "; ")}\n")
+    }
+    b.push_str("\n${c_dim}${meta_footer(r.meta)}${c_reset}\n")
+    b.to_str() catch { _ => "" }
+}

@@ -1,0 +1,139 @@
+namespace bccusage
+
+pub fn parse_flex_date(raw: str) -> std.time.Date fails { std.Malformed } {
+    let s = raw.trim()
+    if (s.len() == 8 && !s.contains("-")) {
+        let iso = "${s[0..4]}-${s[4..6]}-${s[6..8]}"
+        return std.time.parse_date(iso)?
+    }
+    std.time.parse_date(s)?
+}
+
+pub fn weekday_cn(w: std.time.Weekday) -> str {
+    match (w) {
+        .Mon => "周一",
+        .Tue => "周二",
+        .Wed => "周三",
+        .Thu => "周四",
+        .Fri => "周五",
+        .Sat => "周六",
+        .Sun => "周日",
+    }
+}
+
+pub fn weekday_offset_from_mon(w: std.time.Weekday) -> i64 {
+    match (w) {
+        .Mon => 0,
+        .Tue => 1,
+        .Wed => 2,
+        .Thu => 3,
+        .Fri => 4,
+        .Sat => 5,
+        .Sun => 6,
+    }
+}
+
+pub fn make_date_range(since: std.time.Date, until: std.time.Date) -> DateRange {
+    let d0 = std.time.days_from_civil(since)
+    let d1 = std.time.days_from_civil(until)
+    let days: u64 = if (d1 >= d0) { (d1 - d0 + 1).to_u64() } else { 0 }
+    DateRange { since: since, until: until, days: days }
+}
+
+pub fn compute_range(preset: RangePreset, today: std.time.Date) -> DateRange {
+    match (preset) {
+        .Today => make_date_range(today, today),
+        .Yesterday => {
+            let y = std.time.add_days(today, -1)
+            make_date_range(y, y)
+        },
+        .Week => {
+            let off = weekday_offset_from_mon(std.time.weekday(today))
+            let mon = std.time.add_days(today, -off)
+            make_date_range(mon, today)
+        },
+        .LastWeek => {
+            let off = weekday_offset_from_mon(std.time.weekday(today))
+            let mon = std.time.add_days(today, -off - 7)
+            let sun = std.time.add_days(mon, 6)
+            make_date_range(mon, sun)
+        },
+        .Last7d => make_date_range(std.time.add_days(today, -6), today),
+        .Last30d => make_date_range(std.time.add_days(today, -29), today),
+        .Month => {
+            let first = std.time.date(today.year, today.month, 1) catch { _ => today }
+            make_date_range(first, today)
+        },
+    }
+}
+
+pub fn compute_compare_windows(r: DateRange, preset: Option<RangePreset>) -> Vec<CompareWindow> {
+    let out: Vec<CompareWindow> = []
+    let span: i64 = r.days.to_i64()
+    if (preset is .Some(.Week)) {
+        let ps = std.time.add_days(r.since, -7)
+        let pu = std.time.add_days(r.until, -7)
+        out.push(CompareWindow { label: "prevSame", range: make_date_range(ps, pu) })
+        if (r.days < 7) {
+            let pf_end = std.time.add_days(r.since, -1)
+            out.push(CompareWindow { label: "prevFull", range: make_date_range(ps, pf_end) })
+        }
+        return out
+    }
+    if (preset is .Some(.Month)) {
+        let pm_end = std.time.add_days(r.since, -1)
+        let pm_start = std.time.date(pm_end.year, pm_end.month, 1) catch { _ => pm_end }
+        let max_day = std.time.days_in_month(pm_end.year, pm_end.month).to_u64()
+        let end_day_u64 = if (r.days < max_day) { r.days } else { max_day }
+        let pm_same = std.time.add_days(pm_start, end_day_u64.to_i64() - 1)
+        out.push(CompareWindow { label: "prevSame", range: make_date_range(pm_start, pm_same) })
+        if (end_day_u64 < max_day) {
+            out.push(CompareWindow { label: "prevFull", range: make_date_range(pm_start, pm_end) })
+        }
+        return out
+    }
+    let ps = std.time.add_days(r.since, -span)
+    let pu = std.time.add_days(r.since, -1)
+    out.push(CompareWindow { label: "prevSame", range: make_date_range(ps, pu) })
+    out
+}
+
+pub fn week_start_str(date_str: str) -> str {
+    let d = std.time.parse_date(date_str) catch { _ => return date_str.clone() }
+    let off = weekday_offset_from_mon(std.time.weekday(d))
+    std.time.format_date(std.time.add_days(d, -off))
+}
+
+pub fn month_key_str(date_str: str) -> str {
+    if (date_str.len() >= 7) {
+        return date_str[0..7].clone()
+    }
+    date_str.clone()
+}
+
+pub fn date_weekday_cn(date_str: str) -> str {
+    let d = std.time.parse_date(date_str) catch { _ => return "" }
+    weekday_cn(std.time.weekday(d))
+}
+
+pub fn date_from_ts_ms(ts_ms: i64, offset_s: i64) -> str {
+    let ns = ts_ms * 1_000_000
+    let dt = std.time.at_offset(std.time.Timestamp { ns: ns }, offset_s)
+    std.time.format_date(dt.date)
+}
+
+pub fn format_local_short(ts_ms: i64, offset_s: i64) -> str {
+    if (ts_ms <= 0) {
+        return "—"
+    }
+    let dt = std.time.at_offset(std.time.Timestamp { ns: ts_ms * 1_000_000 }, offset_s)
+    let m = dt.date.month.to_u64()
+    let d = dt.date.day.to_u64()
+    let hh = dt.time.hour.to_u64()
+    let mm = dt.time.minute.to_u64()
+    let ms = if (m < 10) { "0${m}" } else { "${m}" }
+    let ds = if (d < 10) { "0${d}" } else { "${d}" }
+    let hs = if (hh < 10) { "0${hh}" } else { "${hh}" }
+    let ns = if (mm < 10) { "0${mm}" } else { "${mm}" }
+    "${ms}-${ds} ${hs}:${ns}"
+}

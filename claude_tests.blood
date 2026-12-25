@@ -1,0 +1,35 @@
+namespace bccusage
+
+test "claude jsonl deduplicates streaming messages and skips errors" {
+    provide { std.sys.MemFs } {
+        let lines = std.bytes.Bytes.new()
+        lines.push_str("{\"timestamp\":\"2026-12-23T18:00:00.000Z\",\"sessionId\":\"s1\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":2,\"output_tokens\":100,\"cache_creation_input_tokens\":1000,\"cache_read_input_tokens\":5000,\"cache_creation\":{\"ephemeral_1h_input_tokens\":400}}}}\n")
+        // Duplicate streaming line for same message.id
+        lines.push_str("{\"timestamp\":\"2026-12-23T18:00:01.000Z\",\"sessionId\":\"s1\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":2,\"output_tokens\":100,\"cache_creation_input_tokens\":1000,\"cache_read_input_tokens\":5000,\"cache_creation\":{\"ephemeral_1h_input_tokens\":400}}}}\n")
+        // Error message should be ignored
+        lines.push_str("{\"timestamp\":\"2026-12-23T18:00:02.000Z\",\"sessionId\":\"s1\",\"isApiErrorMessage\":true,\"message\":{\"id\":\"m2\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":999,\"output_tokens\":999,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n")
+        // Unrelated line without usage
+        lines.push_str("{\"timestamp\":\"2026-12-23T18:00:03.000Z\",\"type\":\"user\",\"text\":\"hello\"}\n")
+
+        std.sys.Fs.write("/s1.jsonl", std.bytes.Bytes.into_vec(move lines))?
+        // UTC+8 rolls 2026-12-23T18:00:00Z into 2026-12-24
+        let aggs = parse_claude_jsonl_file("/s1.jsonl", "s1", 28800)?
+        assert aggs.len() == 1
+        assert aggs[0].local_date == "2026-12-24"
+        assert aggs[0].model == "claude-opus-5-6"
+        assert aggs[0].tokens.input == 2
+        assert aggs[0].tokens.output == 100
+        assert aggs[0].tokens.cache_creation == 1000
+        assert aggs[0].tokens.cache_creation_1h == 400
+        assert aggs[0].tokens.cache_read == 5000
+    }
+}
+
+test "claude real jsonl discovery skips nothing when unpruned" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let (cands, stats) = discover_claude_jsonl(0, false)
+        if (stats.total_files > 0) {
+            assert cands.len() == stats.total_files
+        }
+    }
+}

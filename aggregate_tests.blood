@@ -1,0 +1,69 @@
+namespace bccusage
+
+test "cli parses subcommands and flags" {
+    let args: Vec<str> = ["weekly", "--range", "last-week", "--compare", "--format", "json", "--no-cache", "--top", "5"]
+    let opts = parse_cli_args(args.view_of())?
+    assert opts.command is .Weekly
+    assert opts.range_preset is .LastWeek
+    assert opts.compare
+    assert opts.format is .Json
+    assert opts.no_cache
+    assert opts.top_n == 5
+}
+
+test "aggregate computes daily totals, compare, and json output" {
+    let prices = PriceTable { entries: static_fallback_prices(), source: "static" }
+    let aggs: Vec<CachedAgg> = [
+        CachedAgg {
+            local_date: "2026-12-21",
+            agent: "antigravity",
+            session_id: "s1",
+            model: "gemini-4-neon",
+            tokens: TokenCounts { input: 1_000_000, output: 100_000, cache_creation: 0, cache_creation_1h: 0, cache_read: 0, reasoning: 0 },
+            first_ts_ms: 1797811200000,
+            last_ts_ms: 1797814800000,
+        },
+        CachedAgg {
+            local_date: "2026-12-14",
+            agent: "antigravity",
+            session_id: "s0",
+            model: "gemini-4-helium",
+            tokens: TokenCounts { input: 500_000, output: 0, cache_creation: 0, cache_creation_1h: 0, cache_read: 0, reasoning: 0 },
+            first_ts_ms: 1797206400000,
+            last_ts_ms: 1797210000000,
+        },
+    ]
+    let primary = make_date_range(std.time.parse_date("2026-12-21")?, std.time.parse_date("2026-12-21")?)
+    let cmps = compute_compare_windows(primary, .None)
+    // Expand compare window manually to 2026-12-14 for test
+    let custom_cmps: Vec<CompareWindow> = [
+        CompareWindow {
+            label: "prevSame",
+            range: make_date_range(std.time.parse_date("2026-12-14")?, std.time.parse_date("2026-12-14")?),
+        },
+    ]
+    assert cmps.len() == 1
+    let meta = ReportMeta {
+        elapsed_ms: 12,
+        ag_ms: 10,
+        claude_ms: 2,
+        cache_enabled: true,
+        pruned: true,
+        pricing_source: "static",
+        ag_stats: ScanStats {},
+        claude_stats: ScanStats {},
+        warnings: [],
+        session_counts: [],
+    }
+    let rep = build_report(.Daily, "custom", primary, custom_cmps.view_of(), aggs.view_of(), prices, ["antigravity"], 10, true, true, move meta)
+    assert rep.totals.total_tokens == 1_100_000
+    assert rep.totals.cost > 4.49 && rep.totals.cost < 4.51
+    assert rep.compares.len() == 1
+    assert rep.compares[0].totals.total_tokens == 500_000
+    let j = render_json(rep, 28800)
+    assert j.contains("\"totalTokens\":1100000")
+    assert j.contains("\"prevSame\"")
+    let md = render_markdown(rep, 28800)
+    assert md.contains("2026-12-21")
+    assert md.contains("gemini-4-neon")
+}

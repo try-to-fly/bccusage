@@ -1,0 +1,293 @@
+namespace bccusage
+
+const CACHE_SCHEMA_VER: i64 = 4
+
+pub linear struct UsageCache {
+    priv db: bsqlite.Database,
+    priv files: Map<str, FileFingerprint>,
+}
+
+priv fn val_i64(val: view bsqlite.OwnedVal) -> i64 {
+    match (val) {
+        .Int(n) => n,
+        .Real(f) => f.to_i64(),
+        _ => 0,
+    }
+}
+
+priv fn val_u64(val: view bsqlite.OwnedVal) -> u64 {
+    let n = val_i64(val)
+    if (n > 0) { n.to_u64() } else { 0 }
+}
+
+priv fn val_str(val: view bsqlite.OwnedVal) -> str {
+    match (val) {
+        .Text(t) => std.text.from_utf8_slice(t.view_of()) catch { _ => "" },
+        .Blob(b) => std.text.from_utf8_slice(b.view_of()) catch { _ => "" },
+        _ => "",
+    }
+}
+
+priv fn bsqlite_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = try db.exec("PRAGMA journal_mode = WAL")
+    let _ = try db.exec("PRAGMA synchronous = NORMAL")
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS cached_files (path TEXT PRIMARY KEY, agent TEXT, mtime_ns INTEGER, size INTEGER, wal_mtime_ns INTEGER, wal_size INTEGER, schema_ver INTEGER)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS cached_aggs_v2 (path TEXT, local_date TEXT, agent TEXT, session_id TEXT, model TEXT, dedup_key TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_create_tokens INTEGER, cache_create_1h_tokens INTEGER, cache_read_tokens INTEGER, reasoning_tokens INTEGER, first_ts_ms INTEGER, last_ts_ms INTEGER)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_cached_aggs_v2_path ON cached_aggs_v2(path)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_cached_aggs_v2_agent_date ON cached_aggs_v2(agent, local_date)")?
+}
+
+pub fn UsageCache.open(db_path: str) -> UsageCache needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = match (try bsqlite.Database.open_rw_trusted(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => bsqlite.Database.open_rw(db_path)?,
+    }
+    let schema_res = try ensure_schema(mut db)
+    if (schema_res is .Err(e)) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    let files: Map<str, FileFingerprint> = Map.new()
+    let rs_res = try db.query("SELECT path, agent, mtime_ns, size, wal_mtime_ns, wal_size, schema_ver FROM cached_files")
+    if (rs_res is .Ok(rs)) {
+        for i in 0..rs.len() {
+            let ver: i64 = match (rs.cell(i, 6)) {
+                .Some(v) => val_i64(v),
+                .None => 0,
+            }
+            if (ver != CACHE_SCHEMA_VER) { continue }
+            let path = match (rs.cell(i, 0)) { .Some(v) => val_str(v), .None => "" }
+            if (path.is_empty()) { continue }
+            let fp = FileFingerprint {
+                path: path.clone(),
+                agent: match (rs.cell(i, 1)) { .Some(v) => val_str(v), .None => "" },
+                mtime_ns: match (rs.cell(i, 2)) { .Some(v) => val_i64(v), .None => 0 },
+                size: match (rs.cell(i, 3)) { .Some(v) => val_u64(v), .None => 0 },
+                wal_mtime_ns: match (rs.cell(i, 4)) { .Some(v) => val_i64(v), .None => 0 },
+                wal_size: match (rs.cell(i, 5)) { .Some(v) => val_u64(v), .None => 0 },
+            }
+            files.insert(path, fp)
+        }
+    }
+    UsageCache { db: db, files: files }
+}
+
+pub fn UsageCache.close(move c: UsageCache) needs { std.sys.Fs } {
+    let UsageCache { db, files: _ } = move c
+    bsqlite.Database.close(move db)
+}
+
+pub fn UsageCache.matches(c: UsageCache, fp: FileFingerprint) -> bool {
+    let .Some(ex) = c.files.get_view(fp.path) else { return false }
+    ex.mtime_ns == fp.mtime_ns
+        && ex.size == fp.size
+        && ex.wal_mtime_ns == fp.wal_mtime_ns
+        && ex.wal_size == fp.wal_size
+}
+
+pub fn UsageCache.load_all_aggs(
+    mut c: UsageCache,
+    agent_filter: str,
+    since_date: str,
+    until_date: str,
+    allowed_paths: Set<str>,
+) -> (Vec<CachedAgg>, Vec<str>) needs { std.sys.Fs } {
+    let out: Vec<CachedAgg> = []
+    let unlisted_set: Set<str> = Set.new()
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite_text(agent_filter),
+        bsqlite_text(since_date),
+        bsqlite_text(until_date),
+    ]
+    let rs_res = try c.db.query_params(
+        "SELECT path, local_date, agent, session_id, model, dedup_key, input_tokens, output_tokens, cache_create_tokens, cache_create_1h_tokens, cache_read_tokens, reasoning_tokens, first_ts_ms, last_ts_ms FROM cached_aggs_v2 WHERE agent = ? AND local_date >= ? AND local_date <= ?",
+        params.view_of(),
+    )
+    if (rs_res is .Ok(rs)) {
+        for i in 0..rs.len() {
+            let row_path = match (rs.cell(i, 0)) { .Some(v) => val_str(v), .None => "" }
+            if (!allowed_paths.contains(row_path)) {
+                if (!row_path.is_empty()) {
+                    let _ = unlisted_set.insert(row_path)
+                }
+                continue
+            }
+            let local_date = match (rs.cell(i, 1)) { .Some(v) => val_str(v), .None => "" }
+            let agent = match (rs.cell(i, 2)) { .Some(v) => val_str(v), .None => "" }
+            let session_id = match (rs.cell(i, 3)) { .Some(v) => val_str(v), .None => "" }
+            let model = match (rs.cell(i, 4)) { .Some(v) => val_str(v), .None => "" }
+            let dedup_key = match (rs.cell(i, 5)) { .Some(v) => val_str(v), .None => "" }
+            let tok = TokenCounts {
+                input: match (rs.cell(i, 6)) { .Some(v) => val_u64(v), .None => 0 },
+                output: match (rs.cell(i, 7)) { .Some(v) => val_u64(v), .None => 0 },
+                cache_creation: match (rs.cell(i, 8)) { .Some(v) => val_u64(v), .None => 0 },
+                cache_creation_1h: match (rs.cell(i, 9)) { .Some(v) => val_u64(v), .None => 0 },
+                cache_read: match (rs.cell(i, 10)) { .Some(v) => val_u64(v), .None => 0 },
+                reasoning: match (rs.cell(i, 11)) { .Some(v) => val_u64(v), .None => 0 },
+            }
+            let first_ts = match (rs.cell(i, 12)) { .Some(v) => val_i64(v), .None => 0 }
+            let last_ts = match (rs.cell(i, 13)) { .Some(v) => val_i64(v), .None => 0 }
+            out.push(
+                CachedAgg {
+                    local_date: local_date,
+                    agent: agent,
+                    session_id: session_id,
+                    model: model,
+                    dedup_key: dedup_key,
+                    tokens: tok,
+                    first_ts_ms: first_ts,
+                    last_ts_ms: last_ts,
+                },
+            )
+        }
+    }
+    let unlisted: Vec<str> = []
+    for p in unlisted_set.items_view() {
+        unlisted.push(p.clone())
+    }
+    (out, unlisted)
+}
+
+pub fn UsageCache.orphan_paths_for_agent(mut c: UsageCache, agent_filter: str, live_paths: Set<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite_text(agent_filter)]
+    let rs_res = try c.db.query_params("SELECT path FROM cached_files WHERE agent = ?", params.view_of())
+    if (rs_res is .Ok(rs)) {
+        for i in 0..rs.len() {
+            let p = match (rs.cell(i, 0)) { .Some(v) => val_str(v), .None => "" }
+            if (!p.is_empty() && !live_paths.contains(p)) {
+                out.push(p)
+            }
+        }
+    }
+    out
+}
+
+pub fn UsageCache.prune_paths(mut c: UsageCache, paths: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if (paths.is_empty()) {
+        return
+    }
+    let _ = c.db.exec("BEGIN IMMEDIATE")?
+    let ok = true
+    for p in paths {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite_text(p)]
+        let r1 = try c.db.exec_params("DELETE FROM cached_aggs_v2 WHERE path = ?", params.view_of())
+        if (r1 is .Err(_)) { ok = false; break }
+        let r2 = try c.db.exec_params("DELETE FROM cached_files WHERE path = ?", params.view_of())
+        if (r2 is .Err(_)) { ok = false; break }
+        let _ = c.files.remove(p)
+    }
+    if (ok) {
+        let _ = c.db.exec("COMMIT")?
+    } else {
+        let _ = try c.db.exec("ROLLBACK")
+    }
+}
+
+pub fn UsageCache.load_file_aggs(mut c: UsageCache, path: str) -> Vec<CachedAgg> needs { std.sys.Fs } {
+    let out: Vec<CachedAgg> = []
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite_text(path)]
+    let rs_res = try c.db.query_params(
+        "SELECT local_date, agent, session_id, model, dedup_key, input_tokens, output_tokens, cache_create_tokens, cache_create_1h_tokens, cache_read_tokens, reasoning_tokens, first_ts_ms, last_ts_ms FROM cached_aggs_v2 WHERE path = ?",
+        params.view_of(),
+    )
+    if (rs_res is .Ok(rs)) {
+        for i in 0..rs.len() {
+            let local_date = match (rs.cell(i, 0)) { .Some(v) => val_str(v), .None => "" }
+            let agent = match (rs.cell(i, 1)) { .Some(v) => val_str(v), .None => "" }
+            let session_id = match (rs.cell(i, 2)) { .Some(v) => val_str(v), .None => "" }
+            let model = match (rs.cell(i, 3)) { .Some(v) => val_str(v), .None => "" }
+            let dedup_key = match (rs.cell(i, 4)) { .Some(v) => val_str(v), .None => "" }
+            let tok = TokenCounts {
+                input: match (rs.cell(i, 5)) { .Some(v) => val_u64(v), .None => 0 },
+                output: match (rs.cell(i, 6)) { .Some(v) => val_u64(v), .None => 0 },
+                cache_creation: match (rs.cell(i, 7)) { .Some(v) => val_u64(v), .None => 0 },
+                cache_creation_1h: match (rs.cell(i, 8)) { .Some(v) => val_u64(v), .None => 0 },
+                cache_read: match (rs.cell(i, 9)) { .Some(v) => val_u64(v), .None => 0 },
+                reasoning: match (rs.cell(i, 10)) { .Some(v) => val_u64(v), .None => 0 },
+            }
+            let first_ts = match (rs.cell(i, 11)) { .Some(v) => val_i64(v), .None => 0 }
+            let last_ts = match (rs.cell(i, 12)) { .Some(v) => val_i64(v), .None => 0 }
+            out.push(
+                CachedAgg {
+                    local_date: local_date,
+                    agent: agent,
+                    session_id: session_id,
+                    model: model,
+                    dedup_key: dedup_key,
+                    tokens: tok,
+                    first_ts_ms: first_ts,
+                    last_ts_ms: last_ts,
+                },
+            )
+        }
+    }
+    out
+}
+
+pub fn UsageCache.store_batch(
+    mut c: UsageCache,
+    updates: Vec<(FileFingerprint, Vec<CachedAgg>)>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if (updates.is_empty()) {
+        return
+    }
+    let _ = c.db.exec("BEGIN IMMEDIATE")?
+    let ok = true
+    for pair in updates {
+        let fp = pair.0
+        let del_p: Vec<bsqlite.OwnedVal> = [bsqlite_text(fp.path)]
+        let r1 = try c.db.exec_params("DELETE FROM cached_aggs_v2 WHERE path = ?", del_p.view_of())
+        if (r1 is .Err(_)) { ok = false; break }
+
+        let up_p: Vec<bsqlite.OwnedVal> = [
+            bsqlite_text(fp.path),
+            bsqlite_text(fp.agent),
+            bsqlite.OwnedVal.Int(fp.mtime_ns),
+            bsqlite.OwnedVal.Int(fp.size.to_i64()),
+            bsqlite.OwnedVal.Int(fp.wal_mtime_ns),
+            bsqlite.OwnedVal.Int(fp.wal_size.to_i64()),
+            bsqlite.OwnedVal.Int(CACHE_SCHEMA_VER),
+        ]
+        let r2 = try c.db.exec_params(
+            "INSERT OR REPLACE INTO cached_files(path, agent, mtime_ns, size, wal_mtime_ns, wal_size, schema_ver) VALUES(?, ?, ?, ?, ?, ?, ?)",
+            up_p.view_of(),
+        )
+        if (r2 is .Err(_)) { ok = false; break }
+
+        for agg in pair.1 {
+            let ins_p: Vec<bsqlite.OwnedVal> = [
+                bsqlite_text(fp.path),
+                bsqlite_text(agg.local_date),
+                bsqlite_text(agg.agent),
+                bsqlite_text(agg.session_id),
+                bsqlite_text(agg.model),
+                bsqlite_text(agg.dedup_key),
+                bsqlite.OwnedVal.Int(agg.tokens.input.to_i64()),
+                bsqlite.OwnedVal.Int(agg.tokens.output.to_i64()),
+                bsqlite.OwnedVal.Int(agg.tokens.cache_creation.to_i64()),
+                bsqlite.OwnedVal.Int(agg.tokens.cache_creation_1h.to_i64()),
+                bsqlite.OwnedVal.Int(agg.tokens.cache_read.to_i64()),
+                bsqlite.OwnedVal.Int(agg.tokens.reasoning.to_i64()),
+                bsqlite.OwnedVal.Int(agg.first_ts_ms),
+                bsqlite.OwnedVal.Int(agg.last_ts_ms),
+            ]
+            let r3 = try c.db.exec_params(
+                "INSERT INTO cached_aggs_v2(path, local_date, agent, session_id, model, dedup_key, input_tokens, output_tokens, cache_create_tokens, cache_create_1h_tokens, cache_read_tokens, reasoning_tokens, first_ts_ms, last_ts_ms) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ins_p.view_of(),
+            )
+            if (r3 is .Err(_)) { ok = false; break }
+        }
+        if (!ok) { break }
+        c.files.insert(fp.path.clone(), fp.clone())
+    }
+    if (ok) {
+        let _ = c.db.exec("COMMIT")?
+    } else {
+        let _ = try c.db.exec("ROLLBACK")
+    }
+}
