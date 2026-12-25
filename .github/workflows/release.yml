@@ -55,7 +55,7 @@ jobs:
       matrix:
         include:
           - target: macos-arm64
-            os: macos-15
+            os: macos-latest
             archive: tar.gz
             experimental: false
           - target: linux-x86_64
@@ -175,6 +175,7 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           TAG: ${{ needs.prepare.outputs.tag }}
           TARGET: ${{ matrix.target }}
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
         run: |
           mkdir -p dist stage
           blood build bccusage.main -o stage/bccusage --release
